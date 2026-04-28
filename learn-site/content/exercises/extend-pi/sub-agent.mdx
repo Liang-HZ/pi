@@ -1,0 +1,179 @@
+---
+title: "实操：sub-agent 模式（frontend_review）"
+badge: "实操 2 · sub-agent"
+subtitle: "注册一个普通 tool，让它的 execute spawn 一个子 pi --mode json"
+accentFrom: "#f59e0b"
+accentTo: "#ef4444"
+replay: "04-edit-file-session"
+prev: "/exercises/extend-pi/provider"
+prevLabel: "上一步：自定义 provider"
+next: "/exercises/extend-pi/memory"
+nextLabel: "下一步：memory 模式"
+---
+
+> **诚实说明：sub-agent 不是 first-class API。** pi 里没有
+> `pi.registerSubAgent`。下面写的是个 *pattern* —— 注册一个普通
+> tool，它的 `execute` spawn 一个新的 `pi --mode json` 进程拿到
+> 结构化输出。完整参考实现见
+> `packages/coding-agent/examples/extensions/subagent/index.ts`，
+> 那边支持并行/链式/活动 UI，复杂得多。
+
+## 场景
+
+主 agent 正在改一个 React 组件，你想要一个**完全独立的 context
+window** 里跑一遍"前端 reviewer 视角"的检查 —— 看间距、对齐、可
+访问性、AI slop 模式 —— 然后把结论拿回来。这不是用 hook 实现的
+事情：你需要一个**新的 system prompt + 新的对话历史**，主 agent
+不应该被这些噪音污染。
+
+最简单的实现就是 spawn 一个子 `pi`。
+
+## API 速览
+
+入口仍是 `pi.registerTool` —— sub-agent 只是 tool 的 execute 里 fork
+一个 pi 进程：
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="1033-1035"
+  caption="pi.registerTool 签名"
+/>
+
+参考实现（巨详细）：
+
+<SourceLink
+  file="packages/coding-agent/examples/extensions/subagent/index.ts"
+  lines="1-100"
+  caption="官方 examples/extensions/subagent —— 完整版的 sub-agent 工具（800+ 行）"
+/>
+
+JSON 模式的事件流约定见 main.ts 里的 `runPrintMode`：每行一个 JSON
+event（type: "message" / "toolCall" / "toolResult" / ...）。我们只
+关心 `type === "message" && role === "assistant"`，把里面的 text
+拼起来当结果。
+
+## 代码
+
+<Diff
+  filename="exercises/extend-pi/sub-agent/index.ts"
+  lang="ts"
+  after={`import { spawn } from "node:child_process";
+import { defineTool, type ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { Type } from "@sinclair/typebox";
+
+const FRONTEND_REVIEW_PROMPT = \`You are a senior frontend reviewer.
+Look at the provided code/diff and produce a focused critique:
+  - Visual correctness (spacing, alignment, contrast, hierarchy)
+  - Responsive layout risk
+  - Accessibility issues
+  - "AI slop" patterns
+Return findings as bullet points. Be specific and short.\`;
+
+function extractAssistantText(stdout: string): string {
+  const parts: string[] = [];
+  for (const line of stdout.split("\\n")) {
+    if (!line.trim()) continue;
+    try {
+      const e = JSON.parse(line);
+      if (e?.type === "message" && e.role === "assistant" && Array.isArray(e.content)) {
+        for (const block of e.content) {
+          if (block?.type === "text") parts.push(block.text);
+        }
+      }
+    } catch { /* non-JSON line */ }
+  }
+  return parts.join("\\n").trim();
+}
+
+const frontendReviewTool = defineTool({
+  name: "frontend_review",
+  label: "Frontend Review",
+  description: "Spawn a child pi agent for a frontend-reviewer second opinion.",
+  parameters: Type.Object({
+    target: Type.String(),
+    notes: Type.Optional(Type.String()),
+  }),
+  async execute(_id, { target, notes }, signal) {
+    const userPrompt = \`Review the following: \${target}\${notes ? \`\\nReviewer notes: \${notes}\` : ""}\`;
+    return await new Promise((resolve) => {
+      const child = spawn("pi",
+        ["--mode", "json", "--system-prompt", FRONTEND_REVIEW_PROMPT, "-p", userPrompt],
+        { signal, env: process.env });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (b: Buffer) => { stdout += b.toString(); });
+      child.stderr.on("data", (b: Buffer) => { stderr += b.toString(); });
+      child.on("error", (err) => resolve({
+        content: [{ type: "text", text: \`spawn failed: \${err.message}\` }],
+        details: { code: -1 }, isError: true,
+      }));
+      child.on("close", (code) => {
+        if (code !== 0) {
+          resolve({
+            content: [{ type: "text", text: \`exit \${code}\\n\${stderr.trim()}\` }],
+            details: { code: code ?? -1 }, isError: true,
+          });
+          return;
+        }
+        const text = extractAssistantText(stdout) || "(no review)";
+        resolve({ content: [{ type: "text", text }], details: { code: 0 } });
+      });
+    });
+  },
+});
+
+export default function (pi: ExtensionAPI) {
+  pi.registerTool(frontendReviewTool);
+}`}
+/>
+
+四个 pattern-level 的注意点：
+
+1. **完整隔离的 context window**：子 pi 不知道父 pi 的会话历史，
+   也不会污染回去。
+2. **共享凭证**：`env: process.env` 把 `OPENAI_API_KEY`、
+   `ANTHROPIC_API_KEY` 全继承下去 —— 想换 model 就在 spawn args
+   里加 `--model anthropic/claude-sonnet-4`。
+3. **signal 透传**：`spawn(..., { signal })` —— 主 turn 被 Ctrl+C，
+   子进程也跟着死。
+4. **解析 JSON mode**：每行一个 event，line-by-line `JSON.parse`，
+   非 JSON 行（理论上没有）兜底跳过。
+
+## 加载与测试
+
+<TerminalPlayback
+  command="pi -e ./index.ts"
+  output={`[ext] loaded extend-pi-sub-agent/index.ts (1 tool: frontend_review)
+> Use frontend_review on app/components/Header.tsx — focus on spacing.
+
+> frontend_review { target: "app/components/Header.tsx", notes: "focus on spacing" }
+  [child pi running...]
+  [child pi finished, code=0]
+- nav links sit too tight at narrow viewports — bump gap from 8px to 12px
+- logo and primary CTA share equal weight; tighten via font-weight 600 vs 500
+- focus ring missing on the user-menu button (focusable but no :focus style)`}
+/>
+
+## 小测验
+
+<Quiz
+  question="为什么 pi 不直接做一个 pi.registerSubAgent 一类的 first-class API？"
+  options={[
+    { label: "因为 sub-agent 必须用不同的 model 才安全", explanation: "和 model 选择无关，主 agent 也能用任意 model。" },
+    { label: "因为 spawn 进程已经把所有 isolation 都做对了 —— 独立 context、独立 system prompt、独立 tool 集、独立 process —— 再封一层只会限制可组合性", correct: true, explanation: "正解。'sub-agent' 在概念上就是'另一个 agent'。pi 的 stance 是：你已经有 pi --mode json 这个完美的 RPC 接口，registerTool + spawn 就是 sub-agent 的最小完备 API。再加 wrapper 反而限制 parallel/chain/streaming 这些自由度。" },
+    { label: "实现复杂度太高", explanation: "实现并不难，是设计选择。" },
+    { label: "因为 pi 本来就支持 multi-agent in-process", explanation: "不是。pi 的 Agent 类是 single-context 的；要并行多个 agent 就是 spawn 多个 process。" }
+  ]}
+/>
+
+## 变体
+
+- **并行**：参数加个 `tasks: Array<{ target, notes }>`，并发 spawn 4
+  个子 pi，等所有 promise 都 settle 后拼结果。参考实现已经是这么
+  写的。
+- **链式**：`chain: [{ task1 }, { task2 }]`，第二个 task 的 prompt
+  里塞 `{previous}` 占位符，spawn 完第一个再用结果替换 spawn 第
+  二个。
+- **专用 model**：`spawn("pi", ["--model", "anthropic/claude-sonnet-4",
+  ...])` 让 reviewer 跑在更便宜或更细致的模型上 —— 父子 agent 用
+  不同 model 是常见 pattern。
