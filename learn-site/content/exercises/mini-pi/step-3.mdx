@@ -1,0 +1,114 @@
+---
+title: "Step 3 · Agent Loop"
+badge: "实操 1 · Step 3"
+subtitle: "把 stream + tool 抽成 runAgent({ tools, prompt, maxSteps })"
+accentFrom: "#818cf8"
+accentTo: "#a855f7"
+replay: "03-tool-loop"
+prev: "/exercises/mini-pi/step-2"
+prevLabel: "Step 2"
+next: "/exercises/mini-pi/step-4"
+nextLabel: "Step 4"
+---
+
+## 目标
+
+把"stream → 看 tool_call → 执行 → append → stream"抽成一个真正的循环。新增 `list_files` 工具让模型可以选先列再读，给 `runAgent` 加上 `maxSteps` 防止跑飞。终止条件就是 pi-ai `AssistantMessage.stopReason` 的语义：`stop` / `length` / `error` / `aborted` 都退出，只有 `toolUse` 继续。这是 agent 真正"自主"的最小形态——模型自己决定调几次工具、什么时候停。
+
+## 跑起来
+
+<TerminalPlayback
+  command='OPENAI_API_KEY=sk-... npm start "List files, then read package.json"'
+  output={`[step 1] I'll list the files first.
+  → list_files({"path":"."})
+  ← list_files ok (38 chars)
+[step 2] Now I'll read package.json.
+  → read_file({"path":"package.json"})
+  ← read_file ok (312 chars)
+[step 3] The package is named \`mini-pi-step-3\` and depends on @mariozechner/pi-ai.`}
+  exitCode={0}
+/>
+
+三步：列文件 → 读文件 → 总结。第三步 `stopReason === "stop"`，循环退出。
+
+## 关键代码
+
+<Diff
+  filename="index.ts"
+  lang="ts"
+  before={`// Step 2 — fixed two rounds
+const first = await streamRound(...);
+messages.push(first);
+for (const call of first.content) {
+  if (call.type !== "toolCall") continue;
+  // execute and push toolResult
+}
+await streamRound(...);  // round 2`}
+  after={`// Step 3 — open-ended loop
+for (let step = 0; step < maxSteps; step++) {
+  const stream = streamSimple(model, { systemPrompt, messages, tools: toolList }, { apiKey });
+  for await (const event of stream) { /* print deltas */ }
+  const assistant = await stream.result();
+  messages.push(assistant);
+
+  if (assistant.stopReason !== "toolUse") break;
+
+  for (const block of assistant.content) {
+    if (block.type !== "toolCall") continue;
+    const handler = tools.find((h) => h.tool.name === block.name);
+    const text = handler ? await handler.execute(block.arguments) : \`unknown tool: \${block.name}\`;
+    messages.push({
+      role: "toolResult",
+      toolCallId: block.id,
+      toolName: block.name,
+      content: [{ type: "text", text }],
+      isError: !handler,
+      timestamp: Date.now(),
+    });
+  }
+}`}
+/>
+
+两点关键：
+
+1. **`stopReason !== "toolUse"` 是退出条件，不是 `=== "stop"`。** 因为 `length`（输出截断）、`error`、`aborted` 同样应该终止——只有 `toolUse` 表示模型还想继续。
+2. **`ToolHandler` 是注册新工具的唯一接缝。** 一个对象 = `{ tool: Tool, execute }`，加到数组里就能用。pi-mono 的 `AgentTool` 在它之上还加了 `label`、`prepareArguments`、`renderCall` 等 UI 钩子，但执行模型没变。
+
+## 对照 pi-mono
+
+<SourceLink
+  file="packages/agent/src/agent-loop.ts"
+  lines="155-232"
+  caption="runLoop 的内层 while——和我们的 for 循环一一对应；外层多了一层 followUp 队列处理"
+/>
+
+<SourceLink
+  file="packages/agent/src/agent-loop.ts"
+  lines="390-438"
+  caption="executeToolCallsParallel——pi-mono 默认并行执行多个工具调用，但 await 顺序按 assistant 源顺序，事件流仍是有序的"
+/>
+
+我们目前是串行执行（`for` 循环里 `await`）。对 read-only 工具差别不大；下一步如果要做远程 API 调用，可以改成 `Promise.all`，但要按源顺序 await——pi-mono 的实现是教科书。
+
+## 小测验
+
+<Quiz
+  question="模型在一条 assistant message 里同时调了 list_files 和 read_file（两个 toolCall 块）。我们的循环是怎么处理的？"
+  options={[{
+    label: "只执行第一个 toolCall，第二个被丢掉",
+    correct: false,
+    explanation: "for 循环遍历 content，所有 toolCall 块都会被执行并且各自 push 一条 toolResult。"
+  }, {
+    label: "两个工具按顺序串行执行，对应两条 toolResult 都 push 进 messages，下一轮 stream 看到完整的工具结果",
+    correct: true,
+    explanation: "OpenAI / Anthropic 的 wire format 都允许一条 assistant message 携带多个 toolCall。toolCallId 把每个 result 配回对应的 call。pi-mono 在并行模式下会同时 execute，但 await 顺序仍按源顺序——见 packages/agent/src/agent-loop.ts:390-438。"
+  }, {
+    label: "循环会进死循环，因为 stopReason 一直是 toolUse",
+    correct: false,
+    explanation: "stopReason 是 assistant message 的属性，不是 tool result 的属性。下一轮 stream 之后 stopReason 就更新了。"
+  }]}
+/>
+
+## 下一步
+
+代码已经够通用了。下一步**不改代码**——只换 `OPENAI_BASE_URL`，让同一个 agent 跑在 DeepSeek、Ollama 或任意 OpenAI 兼容端点上。这是 pi-ai 统一抽象的实战兑现。
