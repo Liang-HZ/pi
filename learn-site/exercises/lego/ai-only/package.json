@@ -1,0 +1,21 @@
+{
+  "name": "lego-ai-only",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Express + pi-ai streamSimple SSE chat endpoint",
+  "scripts": {
+    "start": "tsx index.ts",
+    "dev": "tsx watch index.ts"
+  },
+  "dependencies": {
+    "@mariozechner/pi-ai": "file:../../../../packages/ai",
+    "express": "^4.21.2"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.10.5",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
+}

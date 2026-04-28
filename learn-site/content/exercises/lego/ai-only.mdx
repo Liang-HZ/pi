@@ -1,0 +1,155 @@
+---
+title: "只用 pi-ai：80 行 Express SSE 服务器"
+badge: "实操 3 · pi-ai 单飞"
+subtitle: "证明 pi-ai 自己就是一块好用的乐高 —— 没有 agent loop，没有 tool，照样能换 provider"
+accentFrom: "#06b6d4"
+accentTo: "#10b981"
+replay: "01-anthropic-text-stream"
+prev: "/exercises/extend-pi/skill"
+prevLabel: "回到二开 pi · skill"
+next: "/exercises/lego/vertical-agent"
+nextLabel: "下一关：垂直 agent"
+---
+
+很多人以为 pi 是"一个 agent"。其实 `@mariozechner/pi-ai` 自己就能用——它是个 **provider 抽象**：把 OpenAI / Anthropic / Google / xAI / Groq / Bedrock / 20+ 个 vendor 的不同 API 形状压成一个 `stream(model, context)` 返回 `AssistantMessageEventStream`。这一关用 80 行 Express 把 `streamSimple()` 直通成一个 `/chat` SSE 端点，验证：**不上 agent loop、不上 tool，pi-ai 照样能让你一行换 provider**。
+
+## 场景
+
+什么时候只用 pi-ai 就够？
+
+- **后端代理**：浏览器不该握 API key，搭一个把 prompt 转 SSE 的服务，是 LLM 应用最常见的形态。pi-agent / coding-agent 太重；你要的就是一个 streaming 通道。
+- **批处理 / 单轮 prompt**：分类、抽取、改写——这类任务每次调用就一个 prompt 一个 response，完全用不上工具循环和状态机。
+- **想换 provider 不想重写**：今天用 Anthropic，明天甲方说要 Bedrock，后天预算砍了换 Groq——只改一行 `getModel()`，剩下的代码原封不动。
+
+反过来，**需要工具循环、需要对话历史 / steering / 多轮 tool**——下一关 `pi-agent` 才是答案。
+
+## 关键代码
+
+整个服务核心就是一个 `for await`，把 pi-ai 的 12 种事件挑 3 种转成 SSE。
+
+<Diff
+  filename="index.ts"
+  after={`import express, { type Request, type Response } from "express";
+import { getModel, streamSimple, type Context } from "@mariozechner/pi-ai";
+
+const app = express();
+app.use(express.json());
+
+// 一行换 provider —— 文件其它地方完全不动
+const model = getModel("anthropic", "claude-3-5-haiku-20241022");
+
+app.post("/chat", async (req: Request, res: Response) => {
+  const prompt = String(req.body?.prompt ?? "").trim();
+  if (!prompt) return void res.status(400).json({ error: "prompt required" });
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.flushHeaders?.();
+
+  const send = (event: string, data: unknown) => {
+    res.write(\`event: \${event}\\ndata: \${JSON.stringify(data)}\\n\\n\`);
+  };
+
+  // HTTP 客户端断开 -> 取消 pi-ai 流 -> 不再烧 token
+  const controller = new AbortController();
+  req.on("close", () => controller.abort());
+
+  const ctx: Context = {
+    systemPrompt: "You are a concise, friendly assistant.",
+    messages: [{ role: "user", content: prompt }],
+  };
+
+  const s = streamSimple(model, ctx, { signal: controller.signal });
+  for await (const event of s) {
+    switch (event.type) {
+      case "text_delta":
+        send("delta", { text: event.delta });
+        break;
+      case "done":
+        send("done", { reason: event.reason, usage: event.message.usage });
+        break;
+      case "error":
+        send("error", { reason: event.reason, message: event.error.errorMessage });
+        break;
+    }
+  }
+  res.end();
+});
+
+app.listen(3001);`}
+/>
+
+留意三件事：
+
+1. **`streamSimple` 返回的 `AssistantMessageEventStream` 是 async iterable + `.result()` Promise 的混合体**。`for await` 拿增量、`await s.result()` 拿最终消息——两种都行。
+2. **错误从不抛**——网断了 / 超 context 了，pi-ai 把它编码成一个 `error` 事件，`event.error` 是带 `partial content + errorMessage` 的 `AssistantMessage`。这个契约就是为了让你不用在 `for await` 外面套 try/catch（[§2.1 quiz](/concepts/ai/2-1-event-stream)）。
+3. **AbortController 一路传进去**。HTTP 客户端关连接 → `req.on("close")` → controller.abort() → pi-ai 流发 `error` 事件 reason=`aborted` → loop 结束。整条链路都是声明式的。
+
+## 对照 pi-mono
+
+`streamSimple` 这一行背后，pi-ai 做的事：
+
+<SourceLink file="packages/ai/src/stream.ts" lines="43-50" caption="streamSimple: 查 api-registry，转给对应 provider 的 streamSimple 实现" />
+
+`AssistantMessageEventStream` 是个 EventStream 子类——它把 provider 抛进来的事件存进队列，再喂给 `for await` 的消费者；终态事件 `done` / `error` 触发 `result()` Promise resolve：
+
+<SourceLink file="packages/ai/src/utils/event-stream.ts" lines="4-82" caption="EventStream 队列 + AssistantMessageEventStream：done 解出 final message，error 解出 error.error" />
+
+每个 provider 的 streamSimple 把 `reasoning: 'low'|'medium'|'high'` 这种统一旋钮翻译成 provider-specific 的 `thinkingBudgetTokens` / `reasoning_effort`。换 provider 不影响你的代码就靠这一层：
+
+<SourceLink file="packages/ai/src/providers/register-builtins.ts" lines="366-426" caption="registerBuiltInApiProviders 把 10 个 KnownApi 各绑一对 lazy stream/streamSimple" />
+
+## 跑起来
+
+<TerminalPlayback
+  command="npm install && export ANTHROPIC_API_KEY=sk-ant-... && npm start"
+  output={`added 84 packages in 2s
+
+> lego-ai-only@0.0.0 start
+> tsx index.ts
+
+lego/ai-only listening on http://localhost:3001
+  POST /chat  { "prompt": "..." }   ->  SSE stream
+  GET  /health`}
+/>
+
+另开一个终端打个请求：
+
+<TerminalPlayback
+  command={'curl -N -X POST http://localhost:3001/chat -H "content-type: application/json" -d \'{"prompt":"In one sentence, what is an event stream?"}\''}
+  output={`event: delta
+data: {"text":"An "}
+
+event: delta
+data: {"text":"event stream "}
+
+event: delta
+data: {"text":"is a sequence "}
+
+event: delta
+data: {"text":"of timestamped messages..."}
+
+event: done
+data: {"reason":"stop","usage":{"input":18,"output":24,"cacheRead":0,"cacheWrite":0,"totalTokens":42,"cost":{"total":0.00012,"input":0.0000144,"output":0.0001056,"cacheRead":0,"cacheWrite":0}}}`}
+/>
+
+看那个 `usage` —— pi-ai 把 token 数和 cost（按 model.cost 单价折算）都给你算好了。要换 OpenAI？把第 8 行改成 `getModel("openai", "gpt-4o-mini")`，重启，`usage.cost` 自动按 GPT 的单价重算。
+
+## 小测验
+
+<Quiz
+  question="客户端 curl 请求到一半 Ctrl+C 关连接，pi-ai 的 streamSimple() 此时观察到什么？"
+  options={[{
+    label: "for await 循环抛 AbortError，外面的 try/catch 接住",
+    correct: false,
+    explanation: "pi-ai 的 StreamFunction 契约（types.ts:119-129）规定运行时错误必须编码进 stream，不能向上抛——这才让 `for await` 不需要 try/catch。"
+  }, {
+    label: "stream 发一个 type: 'error', reason: 'aborted' 事件，event.error 是带 partial content 的 AssistantMessage，然后正常结束循环",
+    correct: true,
+    explanation: "AbortController.abort() 通过 signal 传给 provider，provider 把异常 catch 住，转成 error 事件 push 进 EventStream。result() resolve 的也是这个 partial AssistantMessage——可以追加到 context 之后续传。"
+  }, {
+    label: "stream 静默结束，最后只发一个 done 事件，reason='stop'",
+    correct: false,
+    explanation: "done 只在正常完成时发；aborted 走 error 通道，stopReason='aborted'。这两条路是分开的，方便上层区分'用户取消'和'模型说完了'。"
+  }]}
+/>
