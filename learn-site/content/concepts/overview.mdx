@@ -1,0 +1,35 @@
+---
+title: pi-mono 全景
+badge: §1 · 总览
+subtitle: 四个 package 怎么咬合，一次 agent turn 走过哪些代码
+accentFrom: "#a5b4fc"
+accentTo: "#22d3ee"
+---
+
+## 四包关系一图
+
+pi-mono 的 agent 主线由 4 个包构成，每一层只做一件事：
+
+- **`packages/ai`** —— 把不同 LLM provider 的协议（Anthropic SSE、OpenAI ChatCompletion、Gemini streamGenerateContent…）统一成同一个事件流
+- **`packages/agent`** —— 在事件流上跑 tool loop：发现 `tool_call` → 执行 → 把结果作为新消息回送
+- **`packages/coding-agent`** —— pi-mono 的"参考实现"。它在 `agent` 之上注册了一组面向编码的 tool，加了 hook / skill / memory / sub-agent 等扩展系统
+- **`packages/tui`** —— 终端渲染层。差分渲染、组件树、键位绑定，让 coding-agent 长得像一个真正的终端 app
+
+## 一次完整 turn
+
+下面这段事件流来自一次真实的 "请帮我读 README" 请求。注意 LLM 是怎么先 `thinking` 再 `tool_call`，然后等 `tool_result` 回来再继续 `text` 输出的：
+
+<EventReplay />
+
+## 这个站点的学习地图
+
+- **§2-§5** 是知识章节：每章端到端讲清一个 package
+- **实操 1 (mini-pi)** 让你用 ~300 行手搓一个最小版
+- **实操 2 (extend-pi)** 让你给真 pi 加 tool / hook / skill / provider / sub-agent / memory
+- **实操 3 (lego)** 让你把 pi 的模块当积木，和 Vercel AI SDK / Google ADK 拼
+
+读完站点你应该能：
+
+1. 看着 pi-mono 的源码不再迷路
+2. 给真 pi 加你想要的能力
+3. 知道什么时候用 pi、什么时候该用别的 SDK
