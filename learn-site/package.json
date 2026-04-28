@@ -11,17 +11,26 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "clsx": "^2.1.1",
+    "framer-motion": "^12.38.0",
     "geist": "^1.7.0",
+    "mermaid": "^11.14.0",
     "next": "15.1.6",
+    "next-mdx-remote": "^6.0.0",
     "react": "19.0.0",
-    "react-dom": "19.0.0"
+    "react-dom": "19.0.0",
+    "shiki": "^4.0.2",
+    "zod": "^4.3.6"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.2.4",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.2",
     "@types/node": "^22.10.5",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitest/ui": "^2.1.8",
+    "jsdom": "^29.1.0",
     "tailwindcss": "^4.2.4",
     "typescript": "^5.7.3",
     "vitest": "^2.1.8"
