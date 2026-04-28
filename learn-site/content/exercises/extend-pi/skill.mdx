@@ -1,0 +1,165 @@
+---
+title: "实操：skill 包（git-helper）"
+badge: "实操 2 · skill"
+subtitle: "不写 TypeScript：一个目录 + SKILL.md + YAML frontmatter 就是一个可被加载的 skill"
+accentFrom: "#f59e0b"
+accentTo: "#ef4444"
+replay: "04-edit-file-session"
+prev: "/exercises/extend-pi/memory"
+prevLabel: "上一步：memory 模式"
+next: "/concepts/extension-points"
+nextLabel: "回到扩展点速查"
+---
+
+## 场景
+
+不是所有"能力"都要写代码。有时候你只是想给 agent 一份**操作手册**：
+"嘿，每次有人问'这个 repo 状态怎么样'，按这个顺序跑这几个 git
+命令，按这个格式回报。"
+
+这就是 skill 的定位：纯 markdown，YAML frontmatter，pi 自动收录。
+和 TypeScript 扩展是两条并行的扩展路径 —— 没有任何代码 API 调用，
+也没有 `package.json`。
+
+## API 速览
+
+skill 系统遵循 [Agent Skills 规范](https://agentskills.io/specification)。
+
+<SourceLink
+  file="packages/coding-agent/src/core/skills.ts"
+  lines="67-86"
+  caption="SkillManifest 类型 —— frontmatter 字段"
+/>
+
+<SourceLink
+  file="packages/coding-agent/src/core/skills.ts"
+  lines="172-279"
+  caption="loadSkillsFromDir —— 怎么找到 SKILL.md"
+/>
+
+<SourceLink
+  file="packages/coding-agent/docs/skills.md"
+  lines="20-42"
+  caption="docs/skills.md —— 4 个查找路径"
+/>
+
+发现规则（简化版）：
+
+- **全局**：`~/.pi/agent/skills/` / `~/.agents/skills/`
+- **项目**：`.pi/skills/` / `.agents/skills/`（cwd 往上走到 git root）
+- 每个 **包含 `SKILL.md` 的子目录**就是一个 skill。
+
+## 代码
+
+scaffold 长这样（注意是目录，不是单文件 ts）：
+
+```
+exercises/extend-pi/skill/
+├── README.md         (说明怎么 install 这个 skill)
+└── git-helper/
+    └── SKILL.md      ← 重点
+```
+
+`SKILL.md` 的 frontmatter + body：
+
+<Diff
+  filename="exercises/extend-pi/skill/git-helper/SKILL.md"
+  lang="markdown"
+  after={`---
+name: git-helper
+description: Inspect a git working tree and recent history before proposing changes. Use when the user asks "what's the state of this repo", before drafting commit messages, or any time you want to ground the next step in actual git output rather than memory.
+license: MIT
+auto_load: true
+---
+
+# Git Helper
+
+A short, predictable workflow for getting your bearings inside a git
+repository. Run these commands in order; stop early as soon as the user's
+request is answered.
+
+## Quick status
+
+\\\`\\\`\\\`bash
+git status --short --branch
+\\\`\\\`\\\`
+
+## Recent history
+
+\\\`\\\`\\\`bash
+git log --oneline -n 20
+\\\`\\\`\\\`
+
+## Diff against main
+
+\\\`\\\`\\\`bash
+git diff main..HEAD --stat
+git diff main..HEAD
+\\\`\\\`\\\`
+
+## Output discipline
+
+- Always show the user the **command** plus the **first 20 lines** of output.
+- Do not run write operations (commit, push, reset, checkout) from this skill.
+`}
+/>
+
+三个 frontmatter 重点：
+
+1. **`name` 必须等于父目录名**（`git-helper`）—— pi 会校验，不一
+   致只是 warning 不致命。
+2. **`description` 是 LLM 决策的关键** —— pi 把 description 拼进
+   system prompt，模型靠它判断什么时候 read SKILL.md 全文。写得
+   越具体，自动加载越准。
+3. **`auto_load: true`** 是约定俗成的提示字段，pi 不强解析。要强
+   制只能 `/skill:git-helper` 显式调用，加 `disable-model-invocation:
+   true`。
+
+## 加载与测试
+
+<TerminalPlayback
+  command="cp -r git-helper ~/.pi/agent/skills/git-helper && pi"
+  output={`[skills] loaded 1 skill: git-helper
+> /skill:git-helper
+
+[force-loads SKILL.md as user message]
+
+> What's the state of this repo? Five most recent commits?
+
+> bash git status --short --branch
+  ## main...origin/main
+   M README.md
+  ?? notes/
+
+> bash git log --oneline -n 5
+  f10cce94 fix(coding-agent): retry ended-without stream errors
+  377eca96 fix(ai,coding-agent): use node:readline import prefix
+  ...
+
+You're on main (clean tracking with origin), README.md is modified locally,
+and there's an untracked notes/ directory. Recent ships: stream-error retry
+fix, Deno-compat readline import, OSS session sharing CTA in docs.`}
+/>
+
+## 小测验
+
+<Quiz
+  question="你写了一个 skill 但 description 写成 'Helps with git stuff.'。LLM 会不会自动加载它？"
+  options={[
+    { label: "会 —— 名字匹配上就 load", explanation: "pi 是把 description 放进 system prompt 让 LLM 判断时机的。description 越虚 LLM 越不知道何时该 load。" },
+    { label: "可能会但不可靠 —— description 太宽泛，模型分不清'git stuff' 包括什么 vs 不包括什么", correct: true, explanation: "正解。description 是 'when to use' 的契约：写 'Use when X / before Y / after Z' 才能让 LLM 准确触发。docs/skills.md 'Description Best Practices' 段专门强调这点。" },
+    { label: "不会 —— 缺少 'auto_load: true'", explanation: "auto_load 是局部约定字段，不是规范要求。pi 不解析。" },
+    { label: "只有用户显式 /skill:git-helper 才会 load", explanation: "默认开启 model-invoked loading；要禁掉得显式 disable-model-invocation: true。" }
+  ]}
+/>
+
+## 变体
+
+- **加资产**：skill 目录可以放 scripts、references、templates。在
+  SKILL.md 里用相对路径引用，agent 会用 `read` 拿过去。
+- **从 Claude Code skill 复用**：`.pi/settings.json` 里写
+  `{"skills": ["~/.claude/skills"]}` —— pi 会扫那个目录复用 Claude
+  Code 的 skill。
+- **package 分发**：把 `skills/` 目录扔到 npm package，在 package
+  的 `package.json` 里加 `pi.skills` 字段，`pi install` 会自动注
+  册。
