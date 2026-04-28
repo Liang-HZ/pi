@@ -1,0 +1,108 @@
+---
+title: "Step 2 · 第一个工具：read_file"
+badge: "实操 1 · Step 2"
+subtitle: "把 stream 调用拆成两轮——中间夹一次手动执行的 fs.readFile"
+accentFrom: "#818cf8"
+accentTo: "#a855f7"
+replay: "03-tool-loop"
+prev: "/exercises/mini-pi/step-1"
+prevLabel: "Step 1"
+next: "/exercises/mini-pi/step-3"
+nextLabel: "Step 3"
+---
+
+## 目标
+
+让模型从"只会吐字"升级到"会调函数"。我们注册一个 `read_file` 工具（TypeBox schema 描述参数），把它放进 `Context.tools`。第一轮 stream 结束时，如果模型决定调工具，最终 `AssistantMessage.content` 会包含 `type: "toolCall"` 的块。我们手动 `fs.readFile` 执行它，把结果包成 `ToolResultMessage` 追加到 `messages` 后面，再 stream 一次让模型基于工具结果继续回答。整个过程恰好两轮——这就是 agent loop 的最小骨架。
+
+## 跑起来
+
+<TerminalPlayback
+  command='OPENAI_API_KEY=sk-... npm start "Read package.json and tell me the dependencies."'
+  output={`I'll read the file first.
+[tool_call] read_file({"path":"package.json"})
+[tool_result] read_file ok (312 chars)
+The package depends on @mariozechner/pi-ai (linked locally) and devDeps tsx + @types/node.`}
+  exitCode={0}
+/>
+
+## 关键代码
+
+<Diff
+  filename="index.ts"
+  lang="ts"
+  before={`// Step 1
+const stream = streamSimple(model, {
+  systemPrompt: "...",
+  messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+}, { apiKey });
+for await (const event of stream) {
+  if (event.type === "text_delta") process.stdout.write(event.delta);
+}`}
+  after={`// Step 2
+const readFileTool: Tool = {
+  name: "read_file",
+  description: "Read a UTF-8 text file...",
+  parameters: Type.Object({ path: Type.String() }),
+};
+
+const first = await streamRound(model, apiKey, messages);
+messages.push(first);
+for (const call of first.content) {
+  if (call.type !== "toolCall") continue;
+  const text = await fs.readFile(path.resolve(call.arguments.path), "utf8");
+  messages.push({
+    role: "toolResult",
+    toolCallId: call.id,
+    toolName: call.name,
+    content: [{ type: "text", text }],
+    isError: false,
+    timestamp: Date.now(),
+  });
+}
+await streamRound(model, apiKey, messages);  // round 2`}
+/>
+
+注意两个不变量：
+
+1. **`AssistantMessage` 整体作为一条 message append。** 不是只 push 工具调用块——pi-ai 的 message 结构里 toolCall 是 assistant 内容的一部分，下一轮 stream 必须看到完整的 assistant message 才能知道"自己上次调用了什么"。
+2. **`ToolResultMessage.toolCallId` 必须对得上 `call.id`。** OpenAI 的 wire format 是按 id 把 result 配回 call 的——配错了你会在第二轮里看到 "tool_call_id not found" 错误。
+
+## 对照 pi-mono
+
+<SourceLink
+  file="packages/agent/src/agent-loop.ts"
+  lines="155-232"
+  caption="runLoop——pi-mono 真正的 agent 循环。我们手写的两轮就是它内层 while 的两次迭代"
+/>
+
+<SourceLink
+  file="packages/agent/src/agent-loop.ts"
+  lines="472-522"
+  caption="prepareToolCall——按 name 在 tools 数组 find，跑 typebox 校验 + beforeToolCall 钩子。我们这一步只做了 find，验证留给下一步"
+/>
+
+差别只在抽象层级：pi-mono 的 loop 还要负责 prepareArguments、validateToolArguments、beforeToolCall 钩子、并发执行、错误转 toolResult；我们这一步只做 happy path，但流程一一对应。
+
+## 小测验
+
+<Quiz
+  question="第一轮 stream 结束后，first.stopReason 最可能是什么？为什么？"
+  options={[{
+    label: "stop——模型说完了，我们也不必走第二轮",
+    correct: false,
+    explanation: "如果是 stop，content 里就不会有 toolCall 块，循环里那段 fs.readFile 永远不会跑。"
+  }, {
+    label: "toolUse——模型决定先调工具再回答",
+    correct: true,
+    explanation: "见 packages/ai/src/types.ts:248。当 done 事件的 reason 是 toolUse 时，AssistantMessage.stopReason = 'toolUse'，content 里至少有一个 toolCall 块。我们必须执行它、把结果塞回 messages，模型才有信息继续。"
+  }, {
+    label: "error——因为我们没有 toolResult",
+    correct: false,
+    explanation: "缺 toolResult 不会让第一轮报错——它会让第二轮报错。第一轮只是模型决定调工具。"
+  }]}
+/>
+
+## 下一步
+
+下一步把这两轮代码抽成 `runAgent({ tools, prompt, maxSteps })`，再加一个 `list_files` 工具。模型会自己决定什么时候停——`stopReason === "stop"` 时退出，否则继续 stream。
