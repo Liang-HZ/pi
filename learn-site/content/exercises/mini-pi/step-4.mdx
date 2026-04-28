@@ -1,0 +1,115 @@
+---
+title: "Step 4 · 换 Provider 不改代码"
+badge: "实操 1 · Step 4"
+subtitle: "同一份 agent loop，跑 OpenAI / DeepSeek / Ollama / vLLM——只改环境变量"
+accentFrom: "#818cf8"
+accentTo: "#a855f7"
+replay: "03-tool-loop"
+prev: "/exercises/mini-pi/step-3"
+prevLabel: "Step 3"
+next: "/exercises/mini-pi/step-5"
+nextLabel: "Step 5"
+---
+
+## 目标
+
+这一步**不写新代码**。我们只改 `OPENAI_BASE_URL` 和 `OPENAI_MODEL`，让步骤 3 的 agent 直接跑在 DeepSeek、Together、Ollama、自建 vLLM 上。这是 pi-ai 在 §2.2 讲的 provider 适配的实战兑现：所有 OpenAI 兼容的 vendor 共用同一份 `openai-completions.ts` 实现，差异通过 `compat` flags 按 baseUrl 自动检测。
+
+## 跑起来
+
+<TerminalPlayback
+  command={`# 1) OpenAI
+OPENAI_BASE_URL=https://api.openai.com/v1 OPENAI_MODEL=gpt-4o-mini npm start "list files"
+
+# 2) DeepSeek
+OPENAI_BASE_URL=https://api.deepseek.com/v1 OPENAI_MODEL=deepseek-chat npm start "list files"
+
+# 3) Ollama (local)
+OPENAI_BASE_URL=http://localhost:11434/v1 OPENAI_MODEL=qwen2.5-coder:7b OPENAI_API_KEY=ollama npm start "list files"`}
+  output={`[provider] http://localhost:11434/v1
+[model] qwen2.5-coder:7b
+[step 1] I'll list the files first.
+  → list_files({"path":"."})
+  ← list_files ok (38 chars)
+[step 2] The directory contains: index.ts, package.json, README.md, node_modules/.`}
+  exitCode={0}
+/>
+
+## 关键代码
+
+**没有变化。** 整个 step-4 的 `index.ts` 和 step-3 几乎一字不差，只多了两行打印当前 provider / model 的诊断输出：
+
+<Diff
+  filename="index.ts"
+  lang="ts"
+  before={`async function main() {
+  const env = loadEnv();
+  const model: Model<"openai-completions"> = { ...step-3 model... };
+  await runAgent({ model, apiKey: env.apiKey, prompt, ... });
+}`}
+  after={`async function main() {
+  const env = loadEnv();
+  const model: Model<"openai-completions"> = {
+    id: env.model,
+    name: env.model,
+    api: "openai-completions",
+    provider: "openai",
+    baseUrl: env.baseUrl,    // <-- the only knob that changes between providers
+    reasoning: false,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 128_000,
+    maxTokens: 4096,
+  };
+  console.log(\`[provider] \${env.baseUrl}\`);
+  console.log(\`[model] \${env.model}\`);
+  await runAgent({ model, apiKey: env.apiKey, prompt, ... });
+}`}
+/>
+
+真正的工作发生在 `streamSimple` 内部：
+
+1. **API dispatch.** `model.api === "openai-completions"` 让 `stream.ts` 路由到 `providers/openai-completions.ts`。
+2. **Compat 自动检测.** Provider 拿到 `baseUrl` 后调 `getCompat()`：
+   - `api.deepseek.com` → 不发 `store` 字段
+   - `api.together.xyz` → 用 `max_completion_tokens` 而不是 `max_tokens`
+   - `localhost:11434` → Ollama，不支持 `reasoning_effort`、可能不支持 `strict`
+   - 自建 vLLM → 你可以在 `model.compat` 里手动覆盖任何一项
+3. **Wire 一致.** 不论后面是哪个 vendor，吐回来的事件流仍然是同一组 12 个 `AssistantMessageEvent`。
+
+## 对照 pi-mono
+
+<SourceLink
+  file="packages/ai/src/providers/openai-completions.ts"
+  lines="860-881"
+  caption="getCompat：URL 检测 + 调用方覆盖合并。我们这一步只用了 URL 检测；vLLM 等场景需要手动设 compat.supportsStrictMode = false"
+/>
+
+<SourceLink
+  file="packages/ai/src/providers/register-builtins.ts"
+  lines="366-426"
+  caption="registerBuiltInApiProviders——所有 KnownApi 都被绑到对应的 lazy stream。openai-completions 这一条服务了 20+ provider"
+/>
+
+## 小测验
+
+<Quiz
+  question="你换到一台自建 vLLM，遇到 'unknown field: strict' 错误。最小修复是什么？"
+  options={[{
+    label: "把 model.api 换成 anthropic-messages",
+    correct: false,
+    explanation: "vLLM 跑的是 OpenAI 协议，换 api 完全跑不通——错的方向。"
+  }, {
+    label: "在 Model 上加 compat: { supportsStrictMode: false }",
+    correct: true,
+    explanation: "见 packages/ai/src/providers/openai-completions.ts:717-731 + 860-881：convertTools 只在 supportsStrictMode !== false 时才发 strict 字段，URL 检测对自建端点不知情，手动覆盖一下就好。这就是 compat 这套设计的标准用法。"
+  }, {
+    label: "把 OPENAI_API_KEY 设成 dummy 然后调 streamSimple 而不是 stream",
+    correct: false,
+    explanation: "无关——api key 跟 strict 字段没关系，streamSimple/stream 也不影响 wire format。"
+  }]}
+/>
+
+## 下一步
+
+代码很自由，但也很危险——agent 现在可以读你 `~/.ssh/id_rsa`，下一步还会让它跑 `bash`。在那之前，我们先加一层最小的沙箱：command-prefix 白名单 + 危险 pattern 黑名单。这就是 §4.1 里 `bashTool` + `tool_call` hook 在你自己代码里的对应物。
