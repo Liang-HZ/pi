@@ -1,0 +1,15 @@
+{
+  "name": "extend-pi-tool",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "description": "pi extension scaffold: a custom db_query tool over a local SQLite notes store.",
+  "dependencies": {
+    "@mariozechner/pi-coding-agent": "file:../../../../packages/coding-agent",
+    "better-sqlite3": "^11.3.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.11",
+    "@types/node": "^22"
+  }
+}

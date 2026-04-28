@@ -1,0 +1,153 @@
+---
+title: "实操：写一个自定义 tool"
+badge: "实操 2 · tool"
+subtitle: "pi.registerTool + TypeBox + better-sqlite3 = 一个可被 LLM 调用的 db_query"
+accentFrom: "#f59e0b"
+accentTo: "#ef4444"
+replay: "04-edit-file-session"
+prev: "/concepts/extension-points"
+prevLabel: "扩展点速查"
+next: "/exercises/extend-pi/pre-hook"
+nextLabel: "下一步：pre-event hook"
+---
+
+## 场景
+
+你想给 pi 加一个"看一眼笔记本"的能力 —— 一个轻量的 SQLite 文件
+`~/.pi/notes.sqlite`，里面有 `notes(id, created_at, topic, body)`。
+LLM 不该直接 `bash sqlite3 ...`：那样的话每个查询都要重新拼 SQL，
+还要解析 stdout。给它一个**结构化、参数校验过、SELECT-only** 的工具，
+拿到的就是直接可用的 JSON。
+
+这是写扩展最高频的入口 —— "给 LLM 一把新的螺丝刀"。
+
+## API 速览
+
+`ToolDefinition` 是所有 tool 的统一形状（内置的 `read` / `bash` /
+`edit` 也走这个）。注意 `parameters` 是 TypeBox 而不是 Zod：
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="369-405"
+  caption="ToolDefinition 接口"
+/>
+
+注册接口本身在 `ExtensionAPI` 上：
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="1033-1035"
+  caption="pi.registerTool 签名"
+/>
+
+`defineTool` 是个保留泛型推断的小 helper（直接写也行，但拿不到
+`Static<TParams>`）：
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="416-420"
+  caption="defineTool helper"
+/>
+
+## 代码
+
+<Diff
+  filename="exercises/extend-pi/tool/index.ts"
+  lang="ts"
+  after={`import { existsSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import Database from "better-sqlite3";
+import { defineTool, type ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { Type } from "@sinclair/typebox";
+
+const DB_PATH = join(homedir(), ".pi", "notes.sqlite");
+let dbHandle: Database.Database | null = null;
+
+function getDb() {
+  if (dbHandle) return dbHandle;
+  if (!existsSync(dirname(DB_PATH))) mkdirSync(dirname(DB_PATH), { recursive: true });
+  const db = new Database(DB_PATH);
+  db.pragma("journal_mode = WAL");
+  db.exec(\`CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    topic TEXT NOT NULL,
+    body TEXT NOT NULL
+  );\`);
+  return (dbHandle = db);
+}
+
+const dbQueryTool = defineTool({
+  name: "db_query",
+  label: "DB Query",
+  description: "Run a read-only SQL query against ~/.pi/notes.sqlite (table notes).",
+  parameters: Type.Object({
+    sql: Type.String({ description: "SELECT statement only." }),
+    params: Type.Optional(Type.Array(Type.Union([Type.String(), Type.Number(), Type.Null()]))),
+  }),
+  async execute(_id, { sql, params }) {
+    const trimmed = sql.trim();
+    if (!/^select\\b/i.test(trimmed)) {
+      return { content: [{ type: "text", text: "Only SELECT permitted." }], details: {}, isError: true };
+    }
+    const rows = getDb().prepare(trimmed).all(...(params ?? []));
+    const text = rows.length === 0 ? "(no rows)" : JSON.stringify(rows, null, 2);
+    return { content: [{ type: "text", text }], details: { sql: trimmed, rowCount: rows.length } };
+  },
+});
+
+export default function (pi: ExtensionAPI) {
+  pi.registerTool(dbQueryTool);
+}`}
+/>
+
+三件事值得注意：
+
+1. **SELECT-only 守门**：直接在 execute 入口判断 —— 比让 sandbox 拒
+   写要可靠得多。
+2. **`details`** 是给 TUI 渲染用的结构化元数据；LLM 看到的只是
+   `content`。
+3. **`isError: true`** 是约定俗成的错误信号；agent 会把它当作
+   `tool_use` 失败、不会 retry，但会喂回 LLM。
+
+完整 scaffold（含 `package.json`、`README.md`）见
+`learn-site/exercises/extend-pi/tool/`。
+
+## 加载与测试
+
+<TerminalPlayback
+  command="pi -e ./index.ts"
+  output={`[ext] loaded extend-pi-tool/index.ts (1 tool: db_query)
+> Insert two rows into notes (topic='extensions', body='trying db_query')
+  and (topic='extensions', body='second note'), then count them.
+
+> bash sqlite3 ~/.pi/notes.sqlite "INSERT INTO notes(topic, body) VALUES ..."
+  ✓ 0 lines
+> db_query { sql: "SELECT count(*) AS n FROM notes WHERE topic = ?", params: ["extensions"] }
+  ✓ rowCount=1
+  [{ "n": 2 }]
+There are 2 notes with topic = 'extensions'.`}
+/>
+
+## 小测验
+
+<Quiz
+  question="你的 db_query 在一个 turn 里和内置 edit 工具同时改了同一个 sqlite 文件（比如做了 ATTACH 然后在另一个 connection 里写）。会出什么问题？"
+  options={[
+    { label: "什么都不会发生 —— SQLite 自带 WAL，只读和写并行没事", explanation: "对于同一行的并发写仍然会冲突。WAL 提升的是读写并发，多写者还是要排队。" },
+    { label: "execute 之间没有互锁 —— 两个 tool 在同一个 turn 并行触发时，可能各拿到旧 snapshot 写回，造成 lost update", correct: true, explanation: "正解。pi 默认并行执行 tool。要 serialize 同一文件的 mutation 必须用 withFileMutationQueue(realpath(file), () => ...)。db_query 这里只读所以不需要，但写工具需要。" },
+    { label: "pi 自动给所有 tool 加了文件锁", explanation: "没有。只有 edit/write 内置工具走 withFileMutationQueue。" },
+    { label: "LLM 会等第一个 tool 完成再发第二个", explanation: "并行 tool call 是默认开启的。" }
+  ]}
+/>
+
+## 变体
+
+- **renderResult**：给 db_query 配一个 `renderResult` slot，把 JSON
+  渲染成表格 —— 见扩展点速查的"自定义 tool 渲染"。
+- **写权限**：把 SELECT 守门去掉、加 transaction 包裹，并
+  `withFileMutationQueue(realpath(DB_PATH), () => ...)` 防并行写
+  打架。
+- **多文件**：参数加个 `database: Type.Optional(Type.String())`，
+  默认 `~/.pi/notes.sqlite`，让 LLM 能在不同 db 间切。
