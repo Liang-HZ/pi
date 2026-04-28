@@ -1,0 +1,29 @@
+{
+  "name": "03-tool-loop",
+  "model": "claude-opus-4-7",
+  "duration_ms": 12000,
+  "events": [
+    { "ts": 150, "type": "thinking", "payload": { "delta": "用户想知道项目里 ReplayEvent 类型定义在哪。我先读 replay-types.ts，再 grep 其他用法。" } },
+    { "ts": 800, "type": "text", "payload": { "delta": "我先读一下类型定义文件。" } },
+    { "ts": 1400, "type": "tool_call", "payload": { "id": "call_a1", "name": "read_file", "args": { "path": "learn-site/components/replay/replay-types.ts" } } },
+    { "ts": 2900, "type": "tool_result", "payload": { "id": "call_a1", "result": "export const ReplayEventSchema = z.discriminatedUnion('type', [...])" } },
+    { "ts": 3500, "type": "text", "payload": { "delta": "找到了。现在搜一下哪些文件引用了 ReplayEvent。" } },
+    { "ts": 4400, "type": "tool_call", "payload": { "id": "call_a2", "name": "grep", "args": { "pattern": "ReplayEvent", "path": "learn-site", "output_mode": "files_with_matches" } } },
+    { "ts": 6100, "type": "tool_result", "payload": { "id": "call_a2", "result": ["components/replay/replay-types.ts", "components/replay/replay-loader.ts", "components/replay/EventReplay.tsx"] } },
+    { "ts": 6800, "type": "text", "payload": { "delta": "ReplayEvent 在三个地方被使用：" } },
+    { "ts": 7400, "type": "text", "payload": { "delta": "类型定义在 replay-types.ts，运行时校验在 replay-loader.ts，UI 渲染在 EventReplay.tsx。" } },
+    { "ts": 10800, "type": "usage", "payload": { "tokens_in": 2840, "tokens_out": 124, "total": 2964 } },
+    { "ts": 11400, "type": "stop", "payload": { "reason": "end_turn" } }
+  ],
+  "annotations": [
+    { "ts": 150, "text": "Agent 循环 第 1 圈开始：thinking 决定下一步动作。这是 ReAct 模式 —— Reason then Act。" },
+    { "ts": 1400, "text": "tool_call 发出。注意 id='call_a1' —— 这个 id 是 LLM provider 给的、用来配对结果的句柄。" },
+    { "ts": 2900, "text": "tool_result.id 必须等于对应 tool_call.id。harness 用这个 id 把结果路由回正确的 turn。" },
+    { "ts": 3500, "text": "Agent 循环 第 2 圈：上一轮的结果回到 LLM，模型决定再调一个工具。循环不靠 if/else，靠 LLM 自己判断什么时候停。" },
+    { "ts": 4400, "text": "第二个 tool_call，id='call_a2'。同一个 turn 里可以有多次 tool_call（甚至并行），每次 id 都不同。" },
+    { "ts": 6100, "text": "tool_result 的 result 是 unknown 类型 —— schema 不约束工具返回什么，由 tool 自己定义。" },
+    { "ts": 6800, "text": "Agent 循环 第 3 圈：LLM 收到所有结果，开始合成最终回答（不再调工具）。" },
+    { "ts": 11400, "text": "stop.reason='end_turn' 表示 LLM 自己决定结束了。如果是 'tool_use'，那循环就还要继续。" }
+  ],
+  "summary": { "tokens_in": 2840, "tokens_out": 124, "tool_calls": 2 }
+}

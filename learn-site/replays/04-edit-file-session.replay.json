@@ -1,0 +1,31 @@
+{
+  "name": "04-edit-file-session",
+  "model": "claude-opus-4-7",
+  "duration_ms": 15000,
+  "events": [
+    { "ts": 200, "type": "thinking", "payload": { "delta": "用户要给 add(a,b) 函数加一个 NaN 防御。我需要：1) 读现有代码 2) 编辑 3) 跑测试验证。" } },
+    { "ts": 900, "type": "text", "payload": { "delta": "我先看一下 add.ts 当前的实现。" } },
+    { "ts": 1500, "type": "tool_call", "payload": { "id": "call_b1", "name": "read_file", "args": { "path": "src/add.ts" } } },
+    { "ts": 2700, "type": "tool_result", "payload": { "id": "call_b1", "result": "export function add(a: number, b: number): number {\n  return a + b;\n}\n" } },
+    { "ts": 3400, "type": "text", "payload": { "delta": "我加一个 NaN 检查。" } },
+    { "ts": 4200, "type": "tool_call", "payload": { "id": "call_b2", "name": "edit_file", "args": { "path": "src/add.ts", "old_string": "  return a + b;", "new_string": "  if (Number.isNaN(a) || Number.isNaN(b)) throw new Error('add: NaN input');\n  return a + b;" } } },
+    { "ts": 6500, "type": "tool_result", "payload": { "id": "call_b2", "result": { "ok": true, "diff": "+  if (Number.isNaN(a) || Number.isNaN(b)) throw new Error('add: NaN input');" } } },
+    { "ts": 7200, "type": "text", "payload": { "delta": "改完了，跑一下测试。" } },
+    { "ts": 8000, "type": "tool_call", "payload": { "id": "call_b3", "name": "bash", "args": { "command": "npm test -- add.test.ts" } } },
+    { "ts": 12400, "type": "tool_result", "payload": { "id": "call_b3", "result": { "exit_code": 0, "stdout": "PASS  src/add.test.ts\n  add\n    ✓ adds two numbers (3 ms)\n    ✓ throws on NaN (1 ms)\n\nTests: 2 passed, 2 total" } } },
+    { "ts": 13200, "type": "text", "payload": { "delta": "完成。NaN 防御加上了，2 个测试全过（包括新加的 NaN 那个）。" } },
+    { "ts": 14200, "type": "usage", "payload": { "tokens_in": 3120, "tokens_out": 186, "total": 3306 } },
+    { "ts": 14700, "type": "stop", "payload": { "reason": "end_turn" } }
+  ],
+  "annotations": [
+    { "ts": 200, "text": "coding-agent 的典型套路：先读 → 再改 → 再验证。三步都通过 tool_call 执行，每步都是循环里的一圈。" },
+    { "ts": 1500, "text": "read_file 是只读工具 —— 安全，不需要确认。让 LLM 先看清楚再动手，是降低幻觉的关键。" },
+    { "ts": 4200, "text": "edit_file 用 old_string/new_string 而非 patch —— 这是 Anthropic 风格的 surgical edit，避免整文件重写。" },
+    { "ts": 6500, "text": "tool_result 可以是结构化对象（这里返回 {ok, diff}），LLM 能从 diff 里确认改动符合预期。" },
+    { "ts": 8000, "text": "第三个 tool: bash 跑测试。coding-agent 把 verify 也纳入循环 —— 改完不验证，等于没改。" },
+    { "ts": 12400, "text": "测试通过。注意 result 的形状由 tool 决定 —— 这里包含 exit_code 和 stdout，给 LLM 足够信息判断成功。" },
+    { "ts": 13200, "text": "三次 tool_call 之后，LLM 决定不再调工具，输出最终总结。loop 自然终止。" },
+    { "ts": 14700, "text": "整个会话就是一条 edit-then-verify 链。pi-mono 的 coding-agent 包就是这种循环的 production 实现。" }
+  ],
+  "summary": { "tokens_in": 3120, "tokens_out": 186, "tool_calls": 3 }
+}

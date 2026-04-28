@@ -1,0 +1,32 @@
+{
+  "name": "05-diff-render-frame",
+  "model": "synthetic-tui-trace",
+  "duration_ms": 4000,
+  "events": [
+    { "ts": 0, "type": "thinking", "payload": { "delta": "scheduling render: state changed → enqueue frame for next tick" } },
+    { "ts": 80, "type": "thinking", "payload": { "delta": "scheduling render: coalescing 3 pending updates into single frame" } },
+    { "ts": 180, "type": "tool_call", "payload": { "id": "diff_1", "name": "diff_scan", "args": { "prev_frame": "frame_42", "next_frame": "frame_43" } } },
+    { "ts": 520, "type": "tool_result", "payload": { "id": "diff_1", "result": { "lines_changed": 3, "regions": [{ "row": 5, "cols": [0, 80] }, { "row": 12, "cols": [10, 40] }, { "row": 20, "cols": [0, 80] }] } } },
+    { "ts": 700, "type": "text", "payload": { "delta": "writing line 5 to buffer: \"loading...\" → \"loaded 1.2k tokens\"" } },
+    { "ts": 1100, "type": "text", "payload": { "delta": "writing line 12 to buffer: spinner frame [⠋] → [⠙]" } },
+    { "ts": 1500, "type": "text", "payload": { "delta": "writing line 20 to buffer: status bar refresh" } },
+    { "ts": 1900, "type": "tool_call", "payload": { "id": "diff_2", "name": "cursor_move", "args": { "row": 5, "col": 0 } } },
+    { "ts": 2050, "type": "tool_result", "payload": { "id": "diff_2", "result": { "ansi": "\u001b[5;1H" } } },
+    { "ts": 2200, "type": "tool_call", "payload": { "id": "diff_3", "name": "flush_buffer", "args": { "bytes": 184 } } },
+    { "ts": 2900, "type": "tool_result", "payload": { "id": "diff_3", "result": { "written": 184, "saved_vs_full_redraw": 6216 } } },
+    { "ts": 3200, "type": "text", "payload": { "delta": "frame 43 committed" } },
+    { "ts": 3500, "type": "usage", "payload": { "tokens_in": 0, "tokens_out": 0, "total": 0 } },
+    { "ts": 3800, "type": "stop", "payload": { "reason": "frame_committed" } }
+  ],
+  "annotations": [
+    { "ts": 0, "text": "TUI 的 differential render 第一步：状态变化触发调度，但不立即重绘。" },
+    { "ts": 80, "text": "coalescing：在一个 tick 内收到的多次更新被合并成一帧。这避免了过度渲染，是 60fps TUI 的基础（research/tui.md §5.1）。" },
+    { "ts": 180, "text": "diff_scan 工具对比上一帧和本帧 —— 类似 React 的 reconciler，但操作的是字符网格。" },
+    { "ts": 520, "text": "结果：80 行只有 3 行变了。'lines_changed: 3' 是 differential 策略的全部价值。" },
+    { "ts": 700, "text": "只把变化的行写入 buffer。注意这里只有 3 个 text 事件 —— 全量重绘需要 80 个。" },
+    { "ts": 1900, "text": "cursor_move + 直接覆写。ANSI escape \\x1b[5;1H 把光标定到第 5 行第 1 列，避免清屏。" },
+    { "ts": 2900, "text": "flush_buffer 一次性写出 184 字节。比 full redraw 省了 6216 字节 —— 这就是为什么 TUI 在低带宽 SSH 下还能流畅。" },
+    { "ts": 3800, "text": "stop.reason='frame_committed' 是合成的、表示一帧渲染完成。整个流程 ~4s，模拟 1 个 tick 的时间被慢放展示。" }
+  ],
+  "summary": { "tokens_in": 0, "tokens_out": 0, "tool_calls": 3 }
+}

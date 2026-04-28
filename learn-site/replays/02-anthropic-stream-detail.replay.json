@@ -1,0 +1,35 @@
+{
+  "name": "02-anthropic-stream-detail",
+  "model": "claude-opus-4-7",
+  "duration_ms": 6000,
+  "events": [
+    { "ts": 100, "type": "thinking", "payload": { "delta": "用户问 SSE 是什么。我先回顾一下 streaming 的基本原理，再给一个简洁解释。" } },
+    { "ts": 600, "type": "text", "payload": { "delta": "SSE" } },
+    { "ts": 720, "type": "text", "payload": { "delta": "（Server-Sent" } },
+    { "ts": 850, "type": "text", "payload": { "delta": " Events）" } },
+    { "ts": 1000, "type": "text", "payload": { "delta": " 是一种" } },
+    { "ts": 1180, "type": "text", "payload": { "delta": "服务器" } },
+    { "ts": 1340, "type": "text", "payload": { "delta": "向客户端" } },
+    { "ts": 1520, "type": "text", "payload": { "delta": "推送数据的协议。" } },
+    { "ts": 1900, "type": "text", "payload": { "delta": " 与 WebSocket 不同，" } },
+    { "ts": 2200, "type": "text", "payload": { "delta": "它是" } },
+    { "ts": 2420, "type": "text", "payload": { "delta": "单向的" } },
+    { "ts": 2680, "type": "text", "payload": { "delta": "（server → client），" } },
+    { "ts": 3000, "type": "text", "payload": { "delta": "运行在" } },
+    { "ts": 3260, "type": "text", "payload": { "delta": " HTTP " } },
+    { "ts": 3500, "type": "text", "payload": { "delta": "之上。" } },
+    { "ts": 3900, "type": "text", "payload": { "delta": " Anthropic 的 streaming API 用的就是 SSE。" } },
+    { "ts": 5200, "type": "usage", "payload": { "tokens_in": 42, "tokens_out": 78, "total": 120 } },
+    { "ts": 5600, "type": "stop", "payload": { "reason": "end_turn" } }
+  ],
+  "annotations": [
+    { "ts": 100, "text": "thinking 事件 —— reasoning 模型的'思考块'。注意它在所有 text 之前到达：模型先想清楚再开口。" },
+    { "ts": 600, "text": "第一个 text delta 到达。delta 是增量片段，UI 把所有 delta 顺序拼接才得到完整回答。" },
+    { "ts": 1180, "text": "看 ts 间隔：~150-300ms 一个 delta。这就是 token-by-token streaming 的真实节奏。" },
+    { "ts": 2200, "text": "discriminated union 的威力：每个事件用 type 字段区分，TS 编译器能精确推导 payload 的形状。" },
+    { "ts": 3900, "text": "delta 大小不固定 —— 有时一个字，有时一句话。取决于 tokenizer 切分和网络打包。" },
+    { "ts": 5200, "text": "usage 事件总在 stop 之前到 —— 携带最终的 token 计数，UI 用它显示成本。" },
+    { "ts": 5600, "text": "stop 事件标记本轮结束。reason 字段告诉你为什么停：end_turn / max_tokens / tool_use / stop_sequence。" }
+  ],
+  "summary": { "tokens_in": 42, "tokens_out": 78, "tool_calls": 0 }
+}
