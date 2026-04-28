@@ -1,0 +1,22 @@
+{
+  "name": "01-anthropic-text-stream",
+  "model": "claude-opus-4-7",
+  "duration_ms": 8000,
+  "events": [
+    { "ts": 200, "type": "thinking", "payload": { "delta": "User wants to read README. I'll use the read_file tool." } },
+    { "ts": 800, "type": "text", "payload": { "delta": "I'll read the README for you." } },
+    { "ts": 1200, "type": "tool_call", "payload": { "id": "call_1", "name": "read_file", "args": { "path": "README.md" } } },
+    { "ts": 2800, "type": "tool_result", "payload": { "id": "call_1", "result": "# pi-mono\nTools for building AI agents..." } },
+    { "ts": 3400, "type": "text", "payload": { "delta": "The repo is pi-mono — a monorepo for building AI agents. " } },
+    { "ts": 4200, "type": "text", "payload": { "delta": "It has 7 packages: ai, agent, coding-agent, tui, mom, pods, web-ui." } },
+    { "ts": 6800, "type": "usage", "payload": { "tokens_in": 1240, "tokens_out": 86, "total": 1326 } },
+    { "ts": 7200, "type": "stop", "payload": { "reason": "end_turn" } }
+  ],
+  "annotations": [
+    { "ts": 200, "text": "LLM 先用 thinking 推理决定调用哪个 tool" },
+    { "ts": 1200, "text": "tool_call 触发：注意 id 字段——后面 tool_result 会引用它" },
+    { "ts": 2800, "text": "tool_result 回到 LLM，新的 turn 开始" },
+    { "ts": 6800, "text": "usage 事件携带累计 token 信息" }
+  ],
+  "summary": { "tokens_in": 1240, "tokens_out": 86, "tool_calls": 1 }
+}
