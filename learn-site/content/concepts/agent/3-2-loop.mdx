@@ -1,0 +1,130 @@
+---
+title: 执行循环
+badge: §3.2 · packages/agent
+subtitle: 用户问 → LLM 决定调 tool → 执行 → 结果回送 LLM —— 一个 turn 的代码地图
+accentFrom: "#818cf8"
+accentTo: "#a855f7"
+replay: "03-tool-loop"
+---
+
+`runAgentLoop` 是真正的执行入口。`agentLoop` / `agentLoopContinue` 只是把它包成 [§2.1 EventStream](/concepts/ai/2-1-event-stream)。一次完整 turn 的所有逻辑都挤在 `runLoop` 里——双层 while。
+
+## 双层 while：内层 turn、外层 follow-up
+
+把 prompt 数组追加到 context、发 `agent_start` + `turn_start` 之后，loop 进入：
+
+<SourceLink file="packages/agent/src/agent-loop.ts" lines="155-232" caption="runLoop: outer follow-up loop + inner turn loop, steering injection, error short-circuit" />
+
+**内层** `while (hasMoreToolCalls || pendingMessages.length > 0)` 是 turn 循环。每次迭代：
+
+1. 把 `pendingMessages`（steering 队列里的消息）注入成 user message——发 `message_start/end` 后 push 到 context
+2. `streamAssistantResponse` 流式拉一条 assistant 消息
+3. 如果 `stopReason` 是 `error` / `aborted`，立刻发 `turn_end` + `agent_end` 退出
+4. 筛出 `toolCall` content：没有就退内层、有就执行
+5. 发 `turn_end`，再问一遍 `getSteeringMessages`——队列有东西就继续内层
+
+**外层** `while (true)` 处理 followUp：内层退出意味着 agent 本来要停，这时检查 `getFollowUpMessages`——队列里还有就当 pending 再起一轮，没有就 `agent_end` 退出。
+
+steering 和 followUp 的差别就是触发时机：steering 在每个 turn 之间被询问，followUp 在 agent 想停时被询问。两个队列都支持 `one-at-a-time` 和 `all` 两种 drain 模式。
+
+## 流式 assistant：context 转换 + LLM 调用
+
+`streamAssistantResponse` 是 [§2 ai 包](/concepts/ai)和 agent 包的接合处：
+
+<SourceLink file="packages/agent/src/agent-loop.ts" lines="238-331" caption="streamAssistantResponse: transformContext → convertToLlm → streamFn → emit message_start/update/end" />
+
+它做三件事：
+
+- `transformContext(messages)`：可选钩子。coding-agent 用它做 [auto-compact](/concepts/coding-agent)（消息太多时压缩历史）
+- `convertToLlm(messages)`：把 `AgentMessage[]` 转成 LLM 能吃的 `Message[]`（去掉 agent 特有字段）
+- `streamFn(model, llmContext, opts)`：调底层 streamSimple，把 LLM 的 `text_delta` / `toolcall_delta` 转发成 `message_update`
+
+partial message 一边流一边被 push 到 `context.messages`——这样如果 abort，transcript 里也有半成品；`done` 时用最终 message 替换数组最后一项。
+
+## 并行模式的有序输出
+
+工具执行有两种模式：`sequential`（一个一个跑）和 `parallel`（默认）。parallel 不是 naive 的 `Promise.all`——它**preflight 串行、execute 并行、回收按 assistant 源顺序**：
+
+<SourceLink file="packages/agent/src/agent-loop.ts" lines="390-438" caption="executeToolCallsParallel: sequential preflight, concurrent execute, source-ordered finalize" />
+
+```ts
+// 1. 串行 preflight：按源顺序发 tool_execution_start
+for (const toolCall of toolCalls) {
+  await emit({ type: "tool_execution_start", ... });
+  const preparation = await prepareToolCall(...);
+  if (preparation.kind === "immediate") results.push(...);
+  else runnableCalls.push(preparation);
+}
+
+// 2. 启动并发 execute
+const runningCalls = runnableCalls.map(prepared => ({
+  prepared,
+  execution: executePreparedToolCall(prepared, signal, emit),
+}));
+
+// 3. 按源顺序 await——即使 b 先 settle 也要等 a 先发完事件
+for (const running of runningCalls) {
+  const executed = await running.execution;
+  results.push(await finalizeExecutedToolCall(...));
+}
+```
+
+第 3 步是关键。即使 `read_file(b)` 比 `read_file(a)` 先返回，`for` 循环卡在 `await runningCalls[0].execution` 直到 `a` 完成；然后才发 `tool_execution_end(a)` → `tool_execution_end(b)`。**事件流和 LLM 看到的 toolResult 顺序永远等于 assistant 源顺序**，UI 不会跳变。
+
+## 一次 turn 的全景
+
+<Mermaid chart={`
+sequenceDiagram
+    participant U as User
+    participant A as Agent
+    participant L as runLoop
+    participant LLM as streamFn
+    participant T as Tool.execute
+
+    U->>A: prompt("...")
+    A->>L: runAgentLoop(prompts, ctx, cfg)
+    L-->>A: agent_start, turn_start, message_start/end (user)
+    loop Until no toolCalls and no queued msgs
+        L->>LLM: streamSimple(model, llmCtx, opts)
+        LLM-->>L: start, text_delta..., done
+        L-->>A: message_start, message_update*, message_end
+        alt assistant has toolCall
+            L->>L: preflight (prepareToolCall)
+            L-->>A: tool_execution_start (per call)
+            par parallel mode
+                L->>T: execute(id, args, signal, onUpdate)
+                T-->>L: result (or throw)
+            end
+            L->>L: afterToolCall hook (merge)
+            L-->>A: tool_execution_end, message_start/end (toolResult)
+            L-->>A: turn_end (with toolResults)
+        else stopReason stop
+            L-->>A: turn_end (toolResults: [])
+        end
+        L->>A: getSteeringMessages?
+    end
+    L->>A: getFollowUpMessages?
+    L-->>A: agent_end (messages)
+    A-->>U: prompt() resolves
+`} />
+
+<EventReplay />
+
+## Quiz
+
+<Quiz
+  question="parallel 模式下，assistant 一条消息同时调用 read_file(a) 和 read_file(b)，但 b 的 execute 先返回。UI 收到的 tool_execution_end 顺序是什么？"
+  options={[{
+    label: "b 先，a 后——按 promise settle 顺序",
+    correct: false,
+    explanation: "如果是 Promise.all + Promise.race 的写法才会这样。pi-agent 用了 for...of await 串行回收，故意放弃了这个时序。"
+  }, {
+    label: "a 先，b 后——按 assistant 源顺序",
+    correct: true,
+    explanation: "executeToolCallsParallel 用 for (const running of runningCalls) { await running.execution } 串行 await——即使 b 先 settle，循环卡在 a 直到它返回，再发 end(a) → end(b)。事件流与源顺序一致。"
+  }, {
+    label: "无序——并发执行不保证顺序",
+    correct: false,
+    explanation: "execute 本身是并发的，但事件 emit 不是。pi-agent 显式串行回收正是为了保证事件流有序。"
+  }]}
+/>

@@ -1,0 +1,92 @@
+---
+title: Tool 协议
+badge: §3.1 · packages/agent
+subtitle: 怎么定义一个 tool、怎么注册到 agent、agent 怎么找到它
+accentFrom: "#818cf8"
+accentTo: "#a855f7"
+replay: "03-tool-loop"
+---
+
+`packages/agent` 在 [§2](/concepts/ai/2-1-event-stream) 的事件流之上加了一件事：**让 LLM 能调用本地代码**。这一切的核心是 `AgentTool` 协议——一个对象格式，外加 loop 在调用前后跑的几道流水线工序。
+
+## AgentTool 是什么
+
+`AgentTool` 扩展自 `pi-ai` 的 `Tool<TParameters>`（name、description、参数 schema），再加三样：
+
+- `label`：UI 用的人类可读名字
+- `prepareArguments?(args)`：在 typebox 校验之前修饰原始参数（兼容老格式、补默认值）
+- `execute(toolCallId, params, signal, onUpdate)`：异步执行函数，**必须**返回 `AgentToolResult<T>`
+
+<SourceLink file="packages/agent/src/types.ts" lines="281-307" caption="AgentTool, AgentToolResult, AgentToolUpdateCallback definitions" />
+
+`AgentToolResult` 有两个字段：`content`（给 LLM 看的 text/image 数组）和 `details`（给日志/UI 看的任意结构化数据）。两条路径分开，不互相污染。
+
+注册方式简单到没有 API：把 tools 放进 `AgentState.tools` 数组就完事了。每次 LLM 调用前 loop 会快照 `context.tools`；运行时 `prepareToolCall` 按 `toolCall.name` 在数组里 `find`，找不到立即返回 `Tool ${name} not found` 的错误结果——LLM 看到 `isError: true`，就会重试或换路径。
+
+## 错误处理：抛，不要返回
+
+这是协议里最容易踩的坑。execute 检测到失败时，**必须** `throw new Error(...)`，**不要**返回 `{ content: [{type:"text", text:"file not found"}] }`。
+
+为什么？看 loop 的捕获逻辑：
+
+<SourceLink file="packages/agent/src/agent-loop.ts" lines="524-559" caption="executePreparedToolCall: invoke execute(), collect onUpdate events, catch thrown errors" />
+
+抛出的异常被 catch 后，loop 把它包成 `isError: true` 的 toolResult；正常 return 的内容则是 `isError: false`。LLM 完全靠这个标记决定要不要重试。把错误塞进 content 字符串，模型看到的是"工具成功执行，结果说找不到文件"——它会以为是数据问题，而不是工具失败。
+
+## 调用前的流水线
+
+从 assistant 消息里冒出一个 `toolCall` block 到 execute 真正跑起来，中间走了五道关：
+
+<SourceLink file="packages/agent/src/agent-loop.ts" lines="472-522" caption="prepareToolCall: lookup by name, prepareArguments, validate, beforeToolCall hook" />
+
+<Mermaid chart={`
+flowchart LR
+    A[AssistantMessage<br/>toolCall block] --> B{Find tool<br/>by name}
+    B -->|not found| E1[immediate error<br/>Tool not found]
+    B -->|found| C[prepareArguments]
+    C --> D[validateToolArguments<br/>typebox schema]
+    D -->|invalid| E2[immediate error<br/>thrown msg]
+    D -->|valid| F{beforeToolCall}
+    F -->|block:true| E3[immediate error<br/>reason]
+    F -->|pass| G[execute<br/>id, params, signal, onUpdate]
+    G -->|throw| E4[error result<br/>isError:true]
+    G -->|return| H[afterToolCall<br/>override merge]
+    H --> I[ToolResultMessage<br/>back to LLM]
+    E1 --> I
+    E2 --> I
+    E3 --> I
+    E4 --> H
+`} />
+
+四个 `immediate error` 出口——每一个都不会调用 execute，都会直接生成一条带错误标记的 toolResult。这意味着你写 tool 时只需要管 execute 内部；name 写错、schema 不匹配、被 hook 拦下，loop 都帮你转成模型可见的错误。
+
+`beforeToolCall` 是 [coding-agent 实现 permission gate](/concepts/coding-agent) 的位置；`afterToolCall` 让你能在结果回 LLM 前 override（比如截断超长输出）。
+
+## 流式进度：onUpdate
+
+长任务（一次大文件读、一次 shell 命令）想边跑边汇报进度时，调用 `onUpdate(partialResult)`。每次调用发一个 `tool_execution_update` 事件。
+
+非显然的细节：loop 内部用 `updateEvents` 数组**收集**这些 emit 的 promise，最后 `await Promise.all`，确保 update 事件不会乱序出现在 `tool_execution_end` 之后。如果只 `emit` 不收集，event listener 慢一点就会看到 `end → update`，UI 就坏了。
+
+<EventReplay />
+
+回放里看 LLM 的 `toolcall_start/delta/end` 事件流：参数是**逐 token 流式**生成的。execute 必须等 `toolcall_end` 之后才会被调用——这就是为什么 prepareToolCall 拿到的 `toolCall.arguments` 总是完整的对象。
+
+## Quiz
+
+<Quiz
+  question="如果你的 execute 函数检测到文件不存在，应该返回 { content: [{type:'text', text:'file not found'}] } 还是 throw new Error('file not found')？"
+  options={[{
+    label: "返回普通 content，反正 LLM 看得懂这句话",
+    correct: false,
+    explanation: "返回普通 content 会被当成成功结果（isError: false）。LLM 会以为工具正常执行，把错误信息当成数据处理。"
+  }, {
+    label: "throw new Error()，loop 会把它转成 isError: true 的 toolResult",
+    correct: true,
+    explanation: "executePreparedToolCall 的 catch 把异常转成 isError: true 的结果——模型看到的是带错误标记的反馈，会触发重试或换路径的行为。"
+  }, {
+    label: "返回 { content: [], details: { error: 'not found' } }",
+    correct: false,
+    explanation: "details 是给 UI/日志看的，LLM 只看 content。空 content + isError: false，模型完全不知道发生了什么。"
+  }]}
+/>

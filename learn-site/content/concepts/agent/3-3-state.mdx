@@ -1,0 +1,125 @@
+---
+title: 状态管理
+badge: §3.3 · packages/agent
+subtitle: 消息历史、abort 信号、错误恢复——pi-agent 怎么把意外变成 assistant message
+accentFrom: "#818cf8"
+accentTo: "#a855f7"
+replay: "03-tool-loop"
+---
+
+[§3.2 runLoop](/concepts/agent/3-2-loop) 是无状态的纯函数。`Agent` 类是它上面的有状态外壳，关心三件事：**transcript（消息历史）**、**run lifecycle（活动运行）**、**queues（steering / followUp）**。
+
+## AgentState：可变 + 响应式友好
+
+`AgentState` 由 `createMutableAgentState` 创建：
+
+<SourceLink file="packages/agent/src/agent.ts" lines="64-91" caption="createMutableAgentState: array slice on assignment, readonly runtime fields" />
+
+`tools` 和 `messages` 用 getter/setter——`state.messages = [...]` 时会 `slice()` 复制顶层数组，但内部 push 仍然是直接改数组。这是个折衷：完全不可变会让流式 push partial 性能差，完全可变又让 UI 难做 diff。
+
+运行时只读字段：
+
+- `isStreaming`：是否在跑
+- `streamingMessage`：当前流式 partial（每次 `message_update` 重新赋值整对象）
+- `pendingToolCalls`：当前在执行的 toolCallId 集合
+- `errorMessage`：最近一次失败/中止的错误信息
+
+**非显然的细节**：`pendingToolCalls` 是 `ReadonlySet<string>`，每次 `tool_execution_start` / `_end` 时**整体替换 Set 对象**而不是 mutate：
+
+```ts
+case "tool_execution_start": {
+  const pendingToolCalls = new Set(this._state.pendingToolCalls);
+  pendingToolCalls.add(event.toolCallId);
+  this._state.pendingToolCalls = pendingToolCalls;  // 整体替换
+  break;
+}
+```
+
+这样 React/Solid/Vue 等响应式框架可以靠引用相等（`prev.pendingToolCalls !== next.pendingToolCalls`）检测变化，不用深比较 Set 内容。如果直接 `mutate.add(...)`，引用不变，UI 不会重渲染。
+
+<SourceLink file="packages/agent/src/agent.ts" lines="491-538" caption="processEvents: state reduction per event type, awaited listener fan-out" />
+
+## runWithLifecycle：永远不抛
+
+`prompt()` / `continue()` 都进 `runWithLifecycle`：
+
+<SourceLink file="packages/agent/src/agent.ts" lines="434-482" caption="runWithLifecycle + handleRunFailure + finishRun: AbortController, error→message conversion, cleanup" />
+
+```ts
+private async runWithLifecycle(executor: (signal: AbortSignal) => Promise<void>): Promise<void> {
+  if (this.activeRun) throw new Error("Agent is already processing.");
+
+  const abortController = new AbortController();
+  this.activeRun = { promise, resolve, abortController };
+  this._state.isStreaming = true;
+
+  try {
+    await executor(abortController.signal);
+  } catch (error) {
+    await this.handleRunFailure(error, abortController.signal.aborted);  // 不抛！
+  } finally {
+    this.finishRun();
+  }
+}
+```
+
+**关键设计**：`catch` 不重新抛出。任何运行时错误（LLM 502、tool 异常逃逸到 loop 外、JSON parse 失败）都被 `handleRunFailure` 转成一条 `stopReason: "aborted" | "error"`、content 为空、带 `errorMessage` 的 assistant 消息，push 到 transcript，然后发一个 `agent_end`。
+
+这意味着**`agent.prompt()` 永远不会 reject**。错误是结构化数据，不是异常。UI 只需要监听 transcript 变化，看到最后一条 `errorMessage` 就显示"已取消 / 错误"——不用包 try/catch。
+
+`finally { finishRun() }` 清理 `isStreaming`、`streamingMessage`、`pendingToolCalls`，并 resolve `activeRun.promise`——这就是 `waitForIdle()` 等的那个 promise。
+
+## 状态机全景
+
+<Mermaid chart={`
+stateDiagram-v2
+    [*] --> Idle: new Agent()
+    Idle --> Streaming: prompt() / continue()
+    Streaming --> Streaming: message_update<br/>(streamingMessage = partial)
+    Streaming --> ToolRunning: tool_execution_start<br/>(pendingToolCalls += id)
+    ToolRunning --> ToolRunning: tool_execution_update
+    ToolRunning --> Streaming: tool_execution_end<br/>(pendingToolCalls -= id)
+    Streaming --> Streaming: turn_end<br/>(check steering queue)
+    Streaming --> Failed: throw / abort()
+    Failed --> Settling: handleRunFailure<br/>push error assistant msg<br/>emit agent_end
+    Streaming --> Settling: agent_end emitted
+    Settling --> Idle: finishRun()<br/>isStreaming=false<br/>activeRun.resolve()
+    Idle --> Idle: reset()<br/>clears messages + queues
+`} />
+
+`abort()` 触发 controller，signal 沿着 `runLoop → streamFn → tool.execute` 往下传。任何感知 signal 的 fetch / 子进程立刻中断，剩下的就交给 `handleRunFailure`。
+
+`reset()` 清掉 messages + 运行时 + 两个 queue——但**不能在 `isStreaming` 时调用**，会抛。要清空必须先 `await agent.abort(); await agent.waitForIdle()`。
+
+## waitForIdle 比你以为的晚一点
+
+`waitForIdle()` 返回 `activeRun.promise`，看起来很简单——但它在 `processEvents` 跑完所有 `agent_end` 监听器之后才 resolve：
+
+```ts
+for (const listener of this.listeners) {
+  await listener(event, signal);  // 串行 await
+}
+```
+
+监听器是 `for...of` 串行 await 的——任何一个监听器 hang，`waitForIdle` 也跟着 hang。所以监听器里别做长 IO，否则 idle 检测会失真。
+
+<EventReplay />
+
+## Quiz
+
+<Quiz
+  question="调用 agent.abort() 之后立刻 await agent.waitForIdle()，promise resolve 时 agent.state.messages 的最后一条是什么？"
+  options={[{
+    label: "用户最后发的那条消息——abort 把流截断了，没新消息",
+    correct: false,
+    explanation: "handleRunFailure 会 push 一条 stopReason: 'aborted' 的 assistant 消息到 transcript。abort 不会丢消息，会变成结构化的失败记录。"
+  }, {
+    label: "一条 stopReason: 'aborted'、content 空、带 errorMessage 的 assistant 消息",
+    correct: true,
+    explanation: "runWithLifecycle 的 catch 走 handleRunFailure：push 一条 aborted assistant 消息，发 agent_end，然后 finishRun 清状态并 resolve。UI 据此显示 '已取消'。"
+  }, {
+    label: "未定义——abort 抛异常出 prompt()，messages 状态不一致",
+    correct: false,
+    explanation: "pi-agent 的设计目标之一就是 prompt() 永远不 reject。catch 把异常转成 message，绝不冒泡。"
+  }]}
+/>
