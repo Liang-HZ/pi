@@ -74,3 +74,29 @@ html, body {
   --color-fg-2: #3f3f46;
   --color-fg-3: #71717a;
 }
+
+/* Shiki output styling */
+.shiki {
+  background: transparent !important;
+  font-family: var(--font-mono);
+  line-height: 1.6;
+}
+.shiki code {
+  display: grid;
+  font-size: inherit;
+}
+.shiki .line {
+  padding: 0 0.25rem;
+}
+.shiki .line[data-line]::before {
+  content: attr(data-line);
+  display: inline-block;
+  width: 2.5rem;
+  margin-right: 1rem;
+  color: var(--color-fg-3);
+  text-align: right;
+  user-select: none;
+}
+.shiki .line:hover {
+  background: var(--color-surface-2);
+}
