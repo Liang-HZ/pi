@@ -1,0 +1,271 @@
+---
+title: 扩展点速查
+badge: 速查 · 全扩展点
+subtitle: 11 个口给你扩 pi —— 名字、API、最小例子、源码锚点、对应实操
+accentFrom: "#f59e0b"
+accentTo: "#a855f7"
+---
+
+这一页是 pi 全部扩展点的一站式查阅表 —— 每个 block 给你一句话定义、一个 10-15 行能直接跑的最小例子、一个 `SourceLink` 锚到 pi-mono 实现的具体行号，以及对应的实操链接。约定：扩展文件落在 `~/.pi/agent/extensions/`（全局，跨项目）或 `.pi/extensions/`（项目级），单 `.ts` / 带 `index.ts` 的目录 / 带 `package.json` 声明 `"pi": { "extensions": [...] }` 的目录都可以；也可以 `pi -e ./file.ts` 一次性挂载。前 8 个是真正"有 API"的扩展点，最后 3 个 (sub-agent / memory / skill) 是约定俗成的模式，下面会标清。
+
+<ExtensionPointCard
+  name="自定义 tool"
+  api="pi.registerTool()"
+  oneLine="注册一个 LLM 可调用的工具：TypeBox 校验参数、可流式吐结果、可自渲染调用/结果行，注册后立刻进入活跃工具列表。"
+  sourceFile="packages/coding-agent/src/core/extensions/types.ts"
+  sourceLines="369-405"
+  exerciseHref="/exercises/extend-pi/tool"
+  example={`import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { Type } from "@sinclair/typebox";
+
+export default function (pi: ExtensionAPI) {
+  pi.registerTool({
+    name: "uppercase",
+    label: "Uppercase",
+    description: "Return the input string uppercased.",
+    parameters: Type.Object({ text: Type.String() }),
+    async execute(_id, { text }) {
+      return { content: [{ type: "text", text: text.toUpperCase() }], details: {} };
+    },
+  });
+}`}
+/>
+
+<ExtensionPointCard
+  name="pre-event hook"
+  api={`pi.on("tool_call", handler)`}
+  oneLine="在动作发生前触发：可以原地改 event.input 改写参数，或返回 { block: true, reason } 拒绝；同类还有 before_agent_start / session_before_* / before_provider_request / input。"
+  sourceFile="packages/coding-agent/src/core/extensions/types.ts"
+  sourceLines="680-739"
+  exerciseHref="/exercises/extend-pi/pre-hook"
+  example={`import { type ExtensionAPI, isToolCallEventType } from "@mariozechner/pi-coding-agent";
+
+export default function (pi: ExtensionAPI) {
+  pi.on("tool_call", async (event, ctx) => {
+    if (isToolCallEventType("bash", event) && /\\brm\\s+-rf\\b/.test(event.input.command)) {
+      const ok = await ctx.ui.confirm("Dangerous", \`Allow: \${event.input.command}?\`);
+      if (!ok) return { block: true, reason: "rejected by permission gate" };
+    }
+  });
+}`}
+/>
+
+<ExtensionPointCard
+  name="post-event hook"
+  api={`pi.on("tool_result", handler)`}
+  oneLine="在动作发生后触发：tool_result handler 像 middleware 一样链式串联，每个 handler 看到的是上一个改完的 value，可返回 { content?, details?, isError? } 继续修补。"
+  sourceFile="packages/coding-agent/src/core/extensions/types.ts"
+  sourceLines="741-798"
+  exerciseHref="/exercises/extend-pi/post-hook"
+  example={`import { type ExtensionAPI, isBashToolResult } from "@mariozechner/pi-coding-agent";
+
+export default function (pi: ExtensionAPI) {
+  pi.on("tool_result", async (event) => {
+    if (!isBashToolResult(event)) return;
+    const stamp = new Date().toISOString();
+    const patched = event.content.map((c) =>
+      c.type === "text" ? { ...c, text: \`[\${stamp}]\\n\${c.text}\` } : c,
+    );
+    return { content: patched };
+  });
+}`}
+/>
+
+<ExtensionPointCard
+  name="自定义 slash command"
+  api="pi.registerCommand()"
+  oneLine="注册一个 /name 命令；handler 拿到的是 super-set 的 ExtensionCommandContext —— waitForIdle / newSession / fork / navigateTree / switchSession / reload，这些只能在用户触发的命令里调，事件 handler 用会死锁。"
+  sourceFile="packages/coding-agent/src/core/extensions/types.ts"
+  sourceLines="963-973"
+  exerciseHref="/exercises/extend-pi/command"
+  example={`import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+
+export default function (pi: ExtensionAPI) {
+  pi.registerCommand("stats", {
+    description: "Show entry count for the current session",
+    handler: async (_args, ctx) => {
+      const n = ctx.sessionManager.getEntries().length;
+      ctx.ui.notify(\`Session has \${n} entries\`, "info");
+    },
+  });
+}`}
+/>
+
+<ExtensionPointCard
+  name="自定义 TUI 组件"
+  api="ctx.ui.custom()"
+  oneLine="临时把 editor 替换成你的 Component（或叠在它上面做 overlay），通过注入的 done(value) 关闭并返回值；handler 可拿到实时的 tui / theme / KeybindingsManager。"
+  sourceFile="packages/coding-agent/src/core/extensions/types.ts"
+  sourceLines="159-174"
+  exerciseHref="/exercises/extend-pi/tui-component"
+  example={`import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { Text } from "@mariozechner/pi-tui";
+
+export default function (pi: ExtensionAPI) {
+  pi.registerCommand("ask-yn", {
+    description: "Ask y/n with a custom component",
+    handler: async (_args, ctx) => {
+      const answer = await ctx.ui.custom<boolean>((_tui, theme, _kb, done) => {
+        const t = new Text(theme.fg("accent", "Press y or n…"), 1, 1);
+        t.onKey = (k) => { if (k === "y") done(true); if (k === "n") done(false); return true; };
+        return t;
+      });
+      ctx.ui.notify(\`You said \${answer ? "yes" : "no"}\`, "info");
+    },
+  });
+}`}
+/>
+
+<ExtensionPointCard
+  name="自定义 tool 渲染"
+  api="renderCall / renderResult"
+  oneLine="在 ToolDefinition 上挂可选的 renderCall 和 renderResult slot，返回 Component 让 TUI 挂在 Box 里；两个 slot 可独立继承，覆盖内置工具的渲染也走这条路。"
+  sourceFile="packages/coding-agent/src/core/extensions/types.ts"
+  sourceLines="338-364"
+  exerciseHref="/exercises/extend-pi/tool-render"
+  example={`import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { Text } from "@mariozechner/pi-tui";
+import { Type } from "@sinclair/typebox";
+
+export default function (pi: ExtensionAPI) {
+  pi.registerTool({
+    name: "ping",
+    label: "Ping",
+    description: "Returns pong with a custom green tick.",
+    parameters: Type.Object({}),
+    async execute() { return { content: [{ type: "text", text: "pong" }], details: {} }; },
+    renderCall(_args, theme) { return new Text(theme.fg("toolTitle", "ping"), 0, 0); },
+    renderResult(_r, _opts, theme) { return new Text(theme.fg("success", "✓ pong"), 0, 0); },
+  });
+}`}
+/>
+
+<ExtensionPointCard
+  name="Session 持久化"
+  api="pi.appendEntry()"
+  oneLine="把一条带 customType 的 CustomEntry 写进 session JSONL —— LLM 看不到，纯扩展状态；启动时遍历 ctx.sessionManager.getBranch() 重建。"
+  sourceFile="packages/coding-agent/src/core/extensions/types.ts"
+  sourceLines="1093-1093"
+  exerciseHref="/exercises/extend-pi/session-state"
+  example={`import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+
+export default function (pi: ExtensionAPI) {
+  let count = 0;
+  pi.on("session_start", (_e, ctx) => {
+    count = 0;
+    for (const entry of ctx.sessionManager.getBranch()) {
+      if (entry.type === "custom" && entry.customType === "tool-counter") {
+        count = (entry.data as { n: number }).n;
+      }
+    }
+  });
+  pi.on("tool_call", () => {
+    count += 1;
+    pi.appendEntry("tool-counter", { n: count });
+  });
+}`}
+/>
+
+<ExtensionPointCard
+  name="自定义 provider"
+  api="pi.registerProvider()"
+  oneLine="新增、覆盖或代理一个模型 provider —— 自定义 baseUrl / headers / models[] / oauth / streamSimple；factory 期注册会排队到 bindCore() 时 flush，运行时注册立刻生效，不用 /reload。"
+  sourceFile="packages/coding-agent/src/core/extensions/types.ts"
+  sourceLines="1192-1207"
+  exerciseHref="/exercises/extend-pi/provider"
+  example={`import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+
+export default function (pi: ExtensionAPI) {
+  pi.registerProvider("acme-proxy", {
+    baseUrl: "https://proxy.acme.test/v1",
+    apiKey: "ACME_PROXY_API_KEY",
+    api: "anthropic-messages",
+    models: [{
+      id: "claude-sonnet-4-20250514",
+      name: "Claude 4 Sonnet (acme proxy)",
+      reasoning: false,
+      input: ["text", "image"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 200_000,
+      maxTokens: 16_384,
+    }],
+  });
+}`}
+/>
+
+<ExtensionPointCard
+  name="自定义 sub-agent"
+  api="pi.registerTool() + spawn pi --mode json"
+  oneLine="模式而非 API：注册一个普通 tool，让它的 execute spawn 一个子 pi 进程（通常配 --mode json）拿到结构化输出 —— 每次调用就是一个全新的 context window / tools / system prompt。"
+  sourceFile="packages/coding-agent/examples/extensions/subagent/index.ts"
+  sourceLines="1-211"
+  exerciseHref="/exercises/extend-pi/subagent"
+  example={`import { spawn } from "node:child_process";
+import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { Type } from "@sinclair/typebox";
+
+export default function (pi: ExtensionAPI) {
+  pi.registerTool({
+    name: "subagent",
+    label: "Sub-agent",
+    description: "Run a child pi agent with an isolated context window.",
+    parameters: Type.Object({ task: Type.String() }),
+    async execute(_id, { task }, signal) {
+      const child = spawn("pi", ["--mode", "json", "-p", task], { signal });
+      let out = "";
+      for await (const chunk of child.stdout) out += chunk.toString();
+      return { content: [{ type: "text", text: out.trim() }], details: {} };
+    },
+  });
+}`}
+/>
+
+<ExtensionPointCard
+  name="memory 系统"
+  api="AGENTS.md walk + before_agent_start"
+  oneLine="模式而非 API：pi 自动从 cwd 走到 git root 收集 AGENTS.md（优先）或 CLAUDE.md，加上全局 ~/.pi/agent/AGENTS.md，拼到 system prompt 的 # Project Context 下。扩展通过 before_agent_start 改 systemPrompt 或 resources_discover 加路径来增量。"
+  sourceFile="packages/coding-agent/src/core/resource-loader.ts"
+  sourceLines="76-112"
+  exerciseHref="/exercises/extend-pi/memory"
+  example={`import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+
+export default function (pi: ExtensionAPI) {
+  pi.on("before_agent_start", async (event, ctx) => {
+    try {
+      const extra = await readFile(join(ctx.cwd, ".pi", "MEMORY.md"), "utf8");
+      return { systemPrompt: \`\${event.systemPrompt}\\n\\n# Local Memory\\n\\n\${extra}\` };
+    } catch { return; }
+  });
+}`}
+/>
+
+<ExtensionPointCard
+  name="skill 包"
+  api="SKILL.md (无代码 API)"
+  oneLine="不需要写代码：往 ~/.pi/agent/skills/ / ~/.agents/skills/ / .pi/skills/ / .agents/skills/ 里丢一个目录，里面放带 YAML frontmatter (name + description) 的 SKILL.md；pi 把 description 拼进 system prompt，并暴露 /skill:<name> 强制加载。遵循 agentskills.io 规范。"
+  sourceFile="packages/coding-agent/src/core/skills.ts"
+  sourceLines="172-279"
+  exerciseHref="/exercises/extend-pi/skill"
+  example={`# 文件树
+~/.pi/agent/skills/git-cleanup/
+└── SKILL.md
+
+# SKILL.md 内容
+---
+name: git-cleanup
+description: Stash local changes, prune merged branches, and report repo status.
+---
+
+# Git Cleanup
+
+1. Run \`git status --short\` and report dirty files.
+2. Stash with message "skill:git-cleanup".
+3. Run \`git fetch --prune\` and list merged branches.
+4. Ask the user before deleting any branch.`}
+/>
+
+## 想看完整概念背景？
+
+这一页是查阅表 —— 想知道扩展系统的事件总线、生命周期、bindCore() 时序、provider 队列怎么 flush，请看 [§4.3 扩展点全图](/concepts/coding-agent/4-3-extensions)。
