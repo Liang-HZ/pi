@@ -1,0 +1,240 @@
+---
+title: "三栈对比：pi-ai vs Vercel AI SDK vs Google GenAI"
+badge: "实操 3 · 三栈对比"
+subtitle: "同一个任务（读 README 总结 2 句话），三种 SDK 各写一份 —— 让抽象边界变具体"
+accentFrom: "#06b6d4"
+accentTo: "#10b981"
+replay: "03-tool-loop"
+prev: "/exercises/lego/vertical-agent"
+prevLabel: "上一关：垂直 agent"
+---
+
+"该用哪个 SDK"是 2026 年最常见的选型问题。这一关把同一个任务（读当前目录的 README.md，总结成 2 句话，工具叫 `read_readme`）用三个 SDK 各实现一遍，让抽象边界变得具体——你能直接看到每家的"loop / streaming / tool dispatch / error"四个维度长什么样。
+
+三个实现都在 `learn-site/exercises/lego/sdk-compare/` 下，每个子目录有自己的 `package.json` 和 `index.ts`。每份都在 50 行左右。
+
+| 子目录 | SDK | 工具循环 |
+|---------|-----|---------|
+| `pi-impl/`     | `@mariozechner/pi-ai` + `@mariozechner/pi-agent-core` | `Agent.prompt()` 自动跑 |
+| `vercel-impl/` | `ai` + `@ai-sdk/openai`（可指 OPENAI_BASE_URL 任意 OpenAI-compat 端点） | `generateText({ tools, maxSteps })` 自动跑 |
+| `google-impl/` | `@google/genai`（`@google/generative-ai` 的官方继任者，"Google ADK / GenAI"） | 手写 `for (let step…)` 循环 |
+
+## 场景
+
+什么时候选哪个？这一节先看代码，下面"对比表"和"什么时候选谁"再总结。
+
+## 关键代码
+
+### pi-impl（pi-ai + pi-agent-core）
+
+<Diff
+  filename="pi-impl/index.ts"
+  after={`import { Agent, type AgentTool } from "@mariozechner/pi-agent-core";
+import { getModel, Type } from "@mariozechner/pi-ai";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+const readReadme: AgentTool = {
+  name: "read_readme",
+  label: "Read README",
+  description: "Read README.md from the current working directory.",
+  parameters: Type.Object({}),
+  async execute() {
+    const text = await readFile(join(process.cwd(), "README.md"), "utf8");
+    return { content: [{ type: "text", text }], details: { bytes: text.length } };
+  },
+};
+
+const agent = new Agent({
+  initialState: {
+    systemPrompt: "You read READMEs and summarize them...",
+    model: getModel("anthropic", "claude-3-5-haiku-20241022"),
+    tools: [readReadme],
+  },
+});
+
+agent.subscribe((event) => {
+  if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+    process.stdout.write(event.assistantMessageEvent.delta);
+  } else if (event.type === "tool_execution_start") {
+    process.stdout.write(\`\\n[pi] tool: \${event.toolName}\\n\`);
+  }
+});
+
+await agent.prompt("Read the README in this folder and summarize it in 2 sentences.");`}
+/>
+
+### vercel-impl（Vercel AI SDK）
+
+<Diff
+  filename="vercel-impl/index.ts"
+  after={`import { generateText, tool } from "ai";
+import { createOpenAI } from "@ai-sdk/openai";
+import { z } from "zod";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+const openai = createOpenAI({
+  apiKey: process.env.OPENAI_API_KEY,
+  baseURL: process.env.OPENAI_BASE_URL, // 任意 OpenAI 兼容端点
+});
+
+const result = await generateText({
+  model: openai("gpt-4o-mini"),
+  system: "You read READMEs and summarize them...",
+  prompt: "Read the README in this folder and summarize it in 2 sentences.",
+  maxSteps: 4,
+  tools: {
+    read_readme: tool({
+      description: "Read README.md from the current working directory.",
+      parameters: z.object({}),
+      execute: async () => {
+        const text = await readFile(join(process.cwd(), "README.md"), "utf8");
+        return { text, bytes: text.length };
+      },
+    }),
+  },
+  experimental_onToolExecutionStart({ toolCall }) {
+    process.stdout.write(\`\\n[vercel] tool: \${toolCall.toolName}\\n\`);
+  },
+});
+
+process.stdout.write(result.text + "\\n");`}
+/>
+
+### google-impl（Google GenAI / Gemini-native）
+
+<Diff
+  filename="google-impl/index.ts"
+  after={`import { GoogleGenAI, Type, type FunctionDeclaration } from "@google/genai";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
+const readReadmeDecl: FunctionDeclaration = {
+  name: "read_readme",
+  description: "Read README.md from the current working directory.",
+  parameters: { type: Type.OBJECT, properties: {}, required: [] },
+};
+
+const tools = [{ functionDeclarations: [readReadmeDecl] }];
+const model = "gemini-2.5-flash";
+const systemInstruction = "You read READMEs and summarize them...";
+
+const contents: any[] = [
+  { role: "user", parts: [{ text: "Read the README in this folder and summarize it in 2 sentences." }] },
+];
+
+let response = await ai.models.generateContent({ model, contents, config: { systemInstruction, tools } });
+
+// 手写 tool 循环
+for (let step = 0; step < 4 && response.functionCalls && response.functionCalls.length; step++) {
+  contents.push({ role: "model", parts: response.candidates![0].content!.parts });
+  const responseParts: any[] = [];
+  for (const call of response.functionCalls) {
+    process.stdout.write(\`\\n[google] tool: \${call.name}\\n\`);
+    if (call.name === "read_readme") {
+      const text = await readFile(join(process.cwd(), "README.md"), "utf8");
+      responseParts.push({ functionResponse: { name: call.name, response: { result: { text } } } });
+    }
+  }
+  contents.push({ role: "user", parts: responseParts });
+  response = await ai.models.generateContent({ model, contents, config: { systemInstruction, tools } });
+}
+
+process.stdout.write((response.text ?? "") + "\\n");`}
+/>
+
+差异已经很清晰：
+
+- **pi-impl** 长得像"组装 lego"：tool 是对象、agent 是对象、subscribe 是观察者。loop 隐藏。
+- **vercel-impl** 长得像"配置一个调用"：tool 是字段，generateText 是一次大调用，loop 由 `maxSteps` 控制。
+- **google-impl** 长得像"裸写协议"：你拿 `functionCalls`，自己 push `functionResponse` parts，自己写 for 循环。
+
+## 对照 pi-mono
+
+pi-impl 那一行 `agent.prompt(...)` 背后是 `runAgentLoop` 的双层 while：
+
+<SourceLink file="packages/agent/src/agent-loop.ts" lines="155-232" caption="runLoop: 外层 follow-up 循环 + 内层 turn 循环 —— vercel-impl 的 maxSteps 等价于这个 while 的边界，google-impl 等价于完全展开的版本" />
+
+`getModel("anthropic", "...")` 之所以能换成 `getModel("openai", "...")` 文件其它地方都不用动，靠的是 KnownApi → KnownProvider 的两级映射：
+
+<SourceLink file="packages/ai/src/types.ts" lines="5-43" caption="KnownApi + KnownProvider 闭集 —— vercel-impl 必须每加一个 provider 装一个新包，pi-impl 24 个 provider 共用一个包" />
+
+## 抽象边界对比
+
+| 维度 | pi-impl | vercel-impl | google-impl |
+|------|---------|-------------|-------------|
+| **provider 切换** | 一行 `getModel(provider, id)`，24+ provider 单包内置 | 每个 provider 一个独立包：`@ai-sdk/openai`、`@ai-sdk/anthropic`、`@ai-sdk/google`… | 单一 provider（Gemini）；想换得换 SDK |
+| **streaming 协议** | 12 种 event 的 discriminated union（`text_delta` / `thinking_delta` / `toolcall_delta` / `done` / `error` / …） | 文本走 `streamText` + callbacks；非流式版 `generateText` 一次返完整 | 拿原始 `Candidate` 流，自己拼 |
+| **tool 定义** | TypeBox `Type.Object({...})`，自带 JSON Schema 序列化 | Zod `z.object({...})`，SDK 内部转 JSON Schema | 直接写 JSON Schema，手指 `Type.OBJECT` 等枚举 |
+| **tool dispatch** | 注册到 `state.tools`，loop 自动 find 并 execute；错误 throw → `isError: true` | `tools: { name: tool({execute}) }`，SDK 自动 loop；错误抛出走 `experimental_onToolExecutionEnd` 的 `tool-error` 分支 | `response.functionCalls` → 自己 dispatch → push `functionResponse` part → 再调 `generateContent` |
+| **多轮循环** | `Agent.prompt()` 自动跑，无 step 限制（拒绝靠 abort/steer） | `maxSteps: 4` 显式上限 | `for (let step = 0; ...)` 手写 |
+| **错误编码** | `error` event in stream，`stopReason: 'error'`/`'aborted'`，partial content 保留 | try/catch；tool 错误进 `experimental_onToolExecutionEnd` 的 `toolOutput.type === 'tool-error'` | try/catch；tool 错误你自己塞回 `functionResponse` 里 |
+| **abort** | `agent.abort()` → AbortController → 全链路传播 | `abortSignal` 选项 | 你自己传 `signal` 给 fetch；对 multi-turn 循环要自己处理 |
+| **state / 历史** | `agent.state.messages` 自带 mutable 历史；steering / followUp 队列 | 无内建状态；你自己存 `result.response.messages` | 无内建状态；你自己拼 `contents[]`（demo 里就是这么做的） |
+| **包大小（DT estimate）** | pi-ai ~85kB + lazy provider deps | `ai` core ~30kB + 每个 `@ai-sdk/*` ~20kB | `@google/genai` ~120kB 单包 |
+
+## 跑起来
+
+每个子目录单独装单独跑：
+
+<TerminalPlayback
+  command={"cd pi-impl && npm install && export ANTHROPIC_API_KEY=sk-ant-... && npm start"}
+  output={`[pi] tool: read_readme
+This README documents three small implementations of the same "summarize my README" task — one each for pi-ai+pi-agent-core, the Vercel AI SDK, and the Google GenAI SDK. It exists to make the abstraction-boundary tradeoffs (provider portability, tool-loop ownership, streaming model) concrete so you can pick the right SDK for your project.`}
+/>
+
+<TerminalPlayback
+  command={"cd vercel-impl && npm install && export OPENAI_API_KEY=sk-... && npm start"}
+  output={`[vercel] tool: read_readme
+This README documents three small implementations of the same "summarize my README" task using pi-ai+pi-agent-core, the Vercel AI SDK, and the Google GenAI SDK. The goal is to make abstraction-boundary tradeoffs concrete by showing each SDK's tool-loop, streaming, and provider-switching ergonomics on identical work.`}
+/>
+
+<TerminalPlayback
+  command={"cd google-impl && npm install && export GEMINI_API_KEY=... && npm start"}
+  output={`[google] tool: read_readme
+This README documents three implementations of an identical task — read the local README and summarize it in two sentences — using pi-ai+pi-agent-core, the Vercel AI SDK, and the Google GenAI SDK. Each ~50 lines, each defining a single read_readme tool, designed to expose how each SDK handles loops, streaming, tool dispatch, and errors.`}
+/>
+
+三个 SDK 出来的总结都合理，行为等价。但每份代码"长什么样"，决定了你日后维护、换 provider、调 prompt、追错误的成本。
+
+## 什么时候选谁
+
+**pi-impl** —— 选这个如果：
+- 想 future-proof：今天 OpenAI，明天 Anthropic，后天某个 OpenAI-compat 自托管。一行 `getModel()` 切。
+- 写复杂 agent：steering、followUp、parallel tool execution、abort、partial state——都现成的。
+- 想要可序列化的 context：`Context` 是纯 JSON，存 / 跨服务 / 跨 provider 接力都简单。
+- TypeBox 优于 Zod：JSON Schema 原生，schema 本身可序列化（Zod 不能）。
+
+**vercel-impl** —— 选这个如果：
+- 已经在 Vercel / Next.js 生态里，要跟 `useChat` / RSC streams 配合。
+- 喜欢"配置一个大调用"的 ergonomics：`generateText({ tools })` 比写 loop 简洁。
+- 不在乎 per-provider 装包（每个 provider 一个独立 `@ai-sdk/*`）。
+
+**google-impl** —— 选这个如果：
+- 你只用 Gemini，别的 provider 不考虑（业务跑在 GCP / Vertex AI，或者重度依赖 Gemini 的 multimodal / 1M context window）。
+- 想要 Gemini-native 的功能（live API、grounding、code execution）——这些走 `@google/genai` 才有。
+- 接受手写 loop / 拼 `contents[]`——这能给你最高控制度，代价是冗长。
+
+补一句：**Vercel + 任何 OpenAI-compat 端点**和**裸 Google GenAI** 之间还有第三种"OpenAI-compat shim"——比如把 `openai` SDK 指向 `https://generativelanguage.googleapis.com/v1beta/openai/`。能跑，但只能用最 lowest-common-denominator 的特性，Gemini 的 thinking / multimodal native 全没了。这就是抽象的代价。
+
+## 小测验
+
+<Quiz
+  question="你的 PoC 跑 OpenAI 跑得不错；客户一句'必须用 Bedrock'，你的代码改动量从大到小排序应该是？"
+  options={[{
+    label: "vercel-impl > google-impl > pi-impl —— Vercel 改动最大因为要换包",
+    correct: false,
+    explanation: "google-impl 改动远比 vercel-impl 大——它整个 SDK 都不支持 Bedrock，得换 SDK 重写；vercel-impl 至少有 @ai-sdk/amazon-bedrock 包，换包 + 改 model 函数就行，业务逻辑保留。"
+  }, {
+    label: "google-impl > vercel-impl > pi-impl —— pi-impl 一行 getModel 切到 bedrock，其它不动",
+    correct: true,
+    explanation: "google-impl 整个换 SDK；vercel-impl 装 @ai-sdk/amazon-bedrock 改 createX 调用、可能调 system 字段格式；pi-impl getModel(\"amazon-bedrock\", \"anthropic.claude-3-5-haiku\")，一行。这就是 'unified provider abstraction' 的实际价值。"
+  }, {
+    label: "pi-impl > vercel-impl > google-impl —— pi-impl 自己实现的 abstraction 多，换底层最复杂",
+    correct: false,
+    explanation: "正相反——pi-impl 的整个目的就是把 24+ provider 的 API 形状压成一个 stream(model, context)。换 provider 就是换 model 对象。它内部为每个 provider 写一份 streamX 实现，但用户看到的就是一行。"
+  }]}
+/>
