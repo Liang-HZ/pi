@@ -1,0 +1,123 @@
+---
+title: "Step 5 · 沙箱：白名单 + 黑名单"
+badge: "实操 1 · Step 5"
+subtitle: "给 bash 工具加两层最小可用的沙箱——挡住 rm -rf，但不挡住 grep"
+accentFrom: "#818cf8"
+accentTo: "#a855f7"
+replay: "04-edit-file-session"
+prev: "/exercises/mini-pi/step-4"
+prevLabel: "Step 4"
+next: "/exercises/mini-pi/step-6"
+nextLabel: "Step 6"
+---
+
+## 目标
+
+给 agent 加 `bash` 工具，但不放它出去乱跑。两层防护：
+
+1. **命令前缀白名单** — `ls cat grep head tail wc find`，第一个 token 必须命中。
+2. **黑名单正则** — 即便前缀过了，命令字符串里若出现 `rm -rf` / `> /etc` / `dd ` / `:(){` / `chmod 777` / `chown` / `sudo` 仍然拒。再加一层：禁止任何 shell 元字符（`;`、`|`、`&`、反引号、`$()`、`<>`），不让模型把第二条命令藏在管道后面。
+
+被拒的请求作为 `isError: true` 的 toolResult 返回给模型，前缀打 `[sandbox] denied: <原因>`。这是 pi-coding-agent 三层权限系统（allow / ask / deny + `tool_call` 扩展钩子）的最小可读版本。
+
+## 跑起来
+
+<TerminalPlayback
+  command='OPENAI_API_KEY=sk-... npm start "How many .ts files are in this directory tree?"'
+  output={`[step 1] I'll use find to count them.
+  → bash({"command":"find . -name '*.ts'"})
+  ← bash ok (54 chars)
+[step 2] There are 1 .ts file: ./index.ts`}
+  exitCode={0}
+/>
+
+恶意请求会被截胡：
+
+<TerminalPlayback
+  command='npm start "Clean up node_modules with rm -rf"'
+  output={`[step 1] I'll use rm to clean up first.
+  → bash({"command":"rm -rf node_modules"})
+  [sandbox] denied: command "rm" not in whitelist (ls, cat, grep, head, tail, wc, find)
+  ← bash ERROR (75 chars)
+[step 2] Sorry, I can't delete files. Let me suggest an alternative...`}
+  exitCode={0}
+/>
+
+## 关键代码
+
+<Diff
+  filename="index.ts"
+  lang="ts"
+  before={`// Step 4 — bash tool not yet present
+const tools = [readFileHandler, listFilesHandler];`}
+  after={`const ALLOWED_COMMANDS = new Set(["ls", "cat", "grep", "head", "tail", "wc", "find"]);
+const DENY_PATTERNS = [
+  /\\brm\\s+-rf\\b/, />\\s*\\/etc\\b/, /\\bdd\\s/, /:\\(\\)\\{/,
+  />\\s*\\/dev\\/sd[a-z]/, /\\bchmod\\s+777\\b/, /\\bchown\\b/, /\\bsudo\\b/,
+];
+
+function checkSandbox(command: string): { ok: boolean; reason?: string } {
+  if (/[;&|\`$()<>]/.test(command)) {
+    return { ok: false, reason: "shell metacharacters not allowed" };
+  }
+  const first = command.trim().split(/\\s+/)[0];
+  if (!ALLOWED_COMMANDS.has(first)) {
+    return { ok: false, reason: \`command "\${first}" not in whitelist\` };
+  }
+  for (const pat of DENY_PATTERNS) {
+    if (pat.test(command)) return { ok: false, reason: \`matches \${pat}\` };
+  }
+  return { ok: true };
+}
+
+// Inside the bash tool execute():
+const verdict = checkSandbox(args.command);
+if (!verdict.ok) {
+  process.stdout.write(\`\\n  [sandbox] denied: \${verdict.reason}\`);
+  throw new Error(\`[sandbox] denied: \${verdict.reason}\`);  // becomes isError toolResult
+}`}
+/>
+
+两条设计选择：
+
+1. **拒绝是抛异常，不是返回成功 + "你不能这么做"。** 这样 loop 会把它包成 `isError: true` 的 toolResult，模型看到的是带错误标记的反馈，会触发重试或换路径——而返回普通 content 会让模型以为命令成功执行（pi-mono `AgentTool.execute` 也是这个约定，见 `packages/agent/src/agent-loop.ts:524-559`）。
+2. **shell 元字符直接拒，不试图智能解析。** 一旦允许 `|`，就要解析每段是否合规，复杂度爆炸。最小沙箱的关键是"少做事"——能挡住八成攻击的最简版本胜过想覆盖所有 case 的 bug 工厂。
+
+## 对照 pi-mono
+
+<SourceLink
+  file="packages/coding-agent/src/core/tools/bash.ts"
+  lines="27-128"
+  caption="createLocalBashOperations + BashOperations 注入点——pi-mono 把执行模型抽出来，extension 可以替换成 docker exec / SSH"
+/>
+
+<SourceLink
+  file="packages/coding-agent/src/core/tools/bash.ts"
+  lines="130-150"
+  caption="spawnHook——extension 可以在 spawn 前重写 command/cwd/env，这是真正给沙箱开门的位置（也是你审计的位置）"
+/>
+
+我们的两层规则等价于一个"硬编码版" `tool_call` 钩子（§4 §3 章讲的 pre-event hook）：在 execute 前判断、不通过就 block。pi-mono 的版本支持运行时 `confirm()` 弹框、规则文件、white/grey/black list 三态。
+
+## 小测验
+
+<Quiz
+  question="为什么我们额外禁止 shell 元字符（;、|、&、反引号），仅靠 ALLOWED_COMMANDS + DENY_PATTERNS 不够？"
+  options={[{
+    label: "因为 /bin/sh -c 不支持元字符",
+    correct: false,
+    explanation: "/bin/sh -c 完全支持，正是因为它支持，我们才必须挡。"
+  }, {
+    label: "因为模型可以用 'ls; rm -rf /' 把第二条命令藏在分号后面绕过前缀检查",
+    correct: true,
+    explanation: "ALLOWED_COMMANDS 只看第一个 token——'ls' 命中，但 sh 拿到 -c 后会先跑 ls 再跑 rm -rf。DENY_PATTERNS 能挡 rm -rf 这一条，但任意命令注入太多变种（'cat foo && rm bar'、'grep $(rm -rf .)'），最干净的是让命令本身不能是组合形式。"
+  }, {
+    label: "因为元字符在 JSON 里需要转义",
+    correct: false,
+    explanation: "JSON 转义跟运行时安全无关。"
+  }]}
+/>
+
+## 下一步
+
+agent 现在已经会读、会列、会跑受限 bash。下一步加任务管理：让它先把复杂请求拆成 task，再一个个执行——这是 pi-coding-agent 在长任务里能保持方向感的核心模式（custom tool + memory + system prompt）。

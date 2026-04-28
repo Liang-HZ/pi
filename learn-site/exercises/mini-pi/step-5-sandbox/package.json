@@ -1,0 +1,16 @@
+{
+  "name": "mini-pi-step-5",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "scripts": {
+    "start": "tsx index.ts"
+  },
+  "dependencies": {
+    "@mariozechner/pi-ai": "file:../../../../packages/ai"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "tsx": "^4.20.3"
+  }
+}
