@@ -1,0 +1,127 @@
+---
+title: 内置工具集
+badge: §4.1 · packages/coding-agent
+subtitle: read / bash / edit / write / grep / find / ls —— pi 给 LLM 的 7 把刀
+accentFrom: "#f59e0b"
+accentTo: "#ef4444"
+replay: "04-edit-file-session"
+---
+
+`coding-agent` 包出厂自带 7 把工具。LLM 通过 `tool_call` 调用它们时走的不是
+特殊路径——它们就是用 `ToolDefinition` 写出来的，跟你后面用 `pi.registerTool`
+注册的扩展工具完全同构。换句话说：内置工具是扩展工具的"参考实现"。
+
+## 两个家族
+
+工具按职能分两组：
+
+- **改写工作区（coding tools）**：`read` / `bash` / `edit` / `write`，是
+  默认 active 的集合。
+- **只读探索（read-only tools）**：`read` / `grep` / `find` / `ls`。
+  prompt 里明确鼓励 LLM 走这几把刀而不是用 `bash` 去 `cat` / `ls`
+  （见 `system-prompt.ts:108-112`）。
+
+启动时通过 `--tools read,grep,bash` 选子集，或 `--no-tools` 全部关掉，
+运行时还能 `pi.setActiveTools([...])` 动态过滤。每把刀都是
+`createXxxToolDefinition(cwd)` 工厂产出，在 `tools/index.ts` 里冻结成
+进程默认单例；想要别的 `cwd`（比如 sub-agent 在临时目录里跑）就再
+调一次工厂。
+
+## 三把代表刀
+
+`read` 最简单——schema、可注入的 `ReadOperations`、50KB / 2000 行截断、
+`renderCall` / `renderResult` 双渲染槽，刚好覆盖 `ToolDefinition` 的全部
+基本面：
+
+<SourceLink
+  file="packages/coding-agent/src/core/tools/read.ts"
+  lines="17-46"
+  caption="schema + ReadOperations 接口"
+/>
+
+<SourceLink
+  file="packages/coding-agent/src/core/tools/read.ts"
+  lines="114-269"
+  caption="工厂 + render 槽 + 进程默认单例"
+/>
+
+`bash` 是最能打的——除了 `BashOperations` 注入点，它还暴露 `spawnHook`，
+让扩展在 `spawn` 之前重写 command / cwd / env，是做 sandbox / 权限网关
+的钥匙：
+
+<SourceLink
+  file="packages/coding-agent/src/core/tools/bash.ts"
+  lines="27-128"
+  caption="schema + createLocalBashOperations"
+/>
+
+<SourceLink
+  file="packages/coding-agent/src/core/tools/bash.ts"
+  lines="130-150"
+  caption="spawnHook 类型定义"
+/>
+
+`grep` 演示了"对外部 CLI 的安全包装"——通过 `ensureTool()` 检查
+ripgrep 是否可用，结果以结构化 `GrepToolDetails` 回传：
+
+<SourceLink
+  file="packages/coding-agent/src/core/tools/grep.ts"
+  lines="23-65"
+  caption="schema + GrepOperations"
+/>
+
+## 一次 read 调用的完整事件流
+
+下图展示 `read` 工具被 LLM 调用后，事件如何穿过扩展系统、到达
+`execute()`、再把结果回传到 LLM。注意每个 `tool_*` 事件都给扩展
+留了截胡机会——这是 §4.3 讲的 hook 机制的"消费端"：
+
+<Mermaid chart={`sequenceDiagram
+    participant LLM
+    participant Agent as Agent (pi-agent-core)
+    participant Wrap as wrapToolDefinition
+    participant Tool as readTool.execute()
+    participant FS as ReadOperations
+    participant Ext as ExtensionRunner
+
+    LLM->>Agent: toolCall { name: "read", input }
+    Agent->>Ext: emit tool_execution_start
+    Agent->>Ext: emit tool_call (可 block / mutate)
+    Ext-->>Agent: { block?: boolean }
+    Agent->>Wrap: invoke wrapped tool
+    Wrap->>Tool: execute(id, params, signal, onUpdate, ctx)
+    Tool->>FS: ops.access(absolutePath)
+    Tool->>FS: ops.readFile(absolutePath)
+    FS-->>Tool: Buffer
+    Tool->>Tool: truncateHead + 格式化 details
+    Tool-->>Wrap: { content, details }
+    Wrap-->>Agent: AgentToolResult
+    Agent->>Ext: emit tool_result (可 patch)
+    Ext-->>Agent: { content?, details?, isError? }
+    Agent->>Ext: emit tool_execution_end
+    Agent-->>LLM: toolResult message`} />
+
+## 同 turn 内的真实事件
+
+下面这段事件流是 "请把这个文件改一下" 真实跑出来的：注意 `read`
+先发，然后 LLM 拼出 `edit` 的 patch。它们落到同一个文件时为什么不会
+互相踩——答案就在 `withFileMutationQueue()`，见下方 quiz：
+
+<EventReplay />
+
+## File mutation queue 的关键
+
+`edit` 和 `write` 都套了 `withFileMutationQueue(absolutePath, fn)`。
+队列以 `realpath()` 后的绝对路径为 key——也就是说，你写一个新工具
+要想跟内置工具串行起来，传进去的必须是 canonical 路径，不能直接
+拿用户给的 raw 参数。
+
+<Quiz
+  question="一个用 pi.registerTool 注册的自定义工具，和内置 edit 在同一个 turn 里写同一个文件。如果你的工具没有调用 withFileMutationQueue()，并发执行下会发生什么？"
+  options={[
+    { label: "Node.js 的 fs 是单线程的，不会有问题", explanation: "pi 默认并发执行 tool call，两个 execute() 会真并发地读-改-写。" },
+    { label: "两个工具会各自读到原始文件、各算一份改动、按完成顺序写回，后写覆盖先写，丢一组改动", correct: true, explanation: "正解。修复方法是用 withFileMutationQueue()，并把 realpath() 后的绝对路径作为 key——这样 symlink 别名也共用同一队列。" },
+    { label: "pi 会自动检测到冲突并报错", explanation: "pi 不做这种自动检测；序列化是工具自己的责任。" },
+    { label: "edit 工具会先用文件锁锁住，自定义工具会等", explanation: "没有 OS 级文件锁，只有应用层的 mutation queue，且只有调用了它的工具才在队里。" }
+  ]}
+/>

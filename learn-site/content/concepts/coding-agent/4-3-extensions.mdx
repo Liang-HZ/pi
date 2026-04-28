@@ -1,0 +1,158 @@
+---
+title: 扩展点全图
+badge: §4.3 · packages/coding-agent
+subtitle: Tool / hook / command / provider / memory / skill —— 11 个口给你扩
+accentFrom: "#f59e0b"
+accentTo: "#ef4444"
+replay: "04-edit-file-session"
+---
+
+pi 的扩展系统不是"一个插件接口"，而是一组互不耦合的注册面 + 一个共享
+事件总线。一个扩展就是一个 TypeScript 模块，默认导出
+`function (pi: ExtensionAPI) { ... }`，里头爱注册啥注册啥。
+
+## 四个注册面
+
+按"动作类型"切，扩展能做的事分四类：
+
+- **生命周期 hook** —— `pi.on("event", handler)`，覆盖约 30 个事件，分五组：
+  resource (`resources_discover`)、session (`session_start`、
+  `session_before_*`、`session_compact`、`session_shutdown`)、agent
+  (`before_agent_start`、`agent_start/end`、`turn_start/end`、`message_*`、
+  `tool_execution_*`、`context`、`before_provider_request`)、tool
+  (`tool_call`、`tool_result`)、user (`user_bash`、`input`、`model_select`)。
+- **能力注册** —— `registerTool` / `registerCommand` / `registerShortcut`
+  / `registerFlag` / `registerMessageRenderer` /
+  `registerProvider` + `unregisterProvider`。
+- **状态化 action** —— `sendMessage` / `sendUserMessage` / `appendEntry`
+  / `setSessionName` / `setLabel` / `setActiveTools` / `setModel` /
+  `setThinkingLevel`，外加共享的 `pi.events` 总线让扩展之间互相喊话。
+- **UI 表面（`ctx.ui`）** —— `select` / `confirm` / `input` / `editor`
+  / `notify` / `setStatus` / `setWidget` / `setFooter` / `setHeader` /
+  `setTitle` / `setEditorComponent` / `custom()` 自定义组件，外加主题。
+
+API 的完整 surface 在一个 interface 里：
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="985-1211"
+  caption="ExtensionAPI 接口"
+/>
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="859-879"
+  caption="ExtensionEvent 联合类型（30 个事件全在这）"
+/>
+
+## 发现 → 加载 → 绑定
+
+扩展按层叠优先级发现：`~/.pi/agent/extensions/`（全局）→
+`.pi/extensions/`（项目）→ settings 里的 `extensions[]` → CLI 上的
+`-e <path>`。每个路径可以是单 `.ts` 文件、带 `index.ts` 的目录，或带
+`package.json` 声明 `"pi": { "extensions": [...] }` 的目录。加载靠
+`@mariozechner/jiti`（编译成 Bun 单文件时换成 bundled virtual modules）。
+
+绑定是一台小状态机：`createExtensionRuntime()` 先造一份"action 全部
+throw"的 runtime；`bindCore()` 在 `AgentSession` 就绪后把真实实现替进去；
+`bindCommandContext()` 给 command handler 额外接上
+`waitForIdle / newSession / fork / ...`（事件 handler 不该用，会死锁）：
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/loader.ts"
+  lines="120-154"
+  caption="createExtensionRuntime（action 桩）"
+/>
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/loader.ts"
+  lines="161-303"
+  caption="createExtensionAPI 工厂"
+/>
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/runner.ts"
+  lines="202-313"
+  caption="ExtensionRunner.bindCore —— 替换桩 + flush queued provider 注册"
+/>
+
+## 启动顺序
+
+下图把扩展从磁盘到收事件的全过程画出来。**关键细节**：在
+factory 函数里调的 `registerProvider` 会进
+`pendingProviderRegistrations` 队列，`bindCore()` 时一起 flush；之后
+（如在事件 handler 里）的调用直接命中真实 `ModelRegistry`，不需要
+`/reload`：
+
+<Mermaid chart={`sequenceDiagram
+    participant CLI as main.ts
+    participant Loader as loader.ts
+    participant Factory as your factory()
+    participant Runner as ExtensionRunner
+    participant Sess as AgentSession
+
+    CLI->>Loader: discoverAndLoadExtensions(paths, cwd)
+    Loader->>Loader: createExtensionRuntime() (桩)
+    loop per extension
+        Loader->>Loader: jiti.import(path)
+        Loader->>Factory: factory(api)
+        Factory->>Loader: pi.on / registerTool / registerProvider (queued)
+    end
+    Loader-->>CLI: { extensions, runtime, errors }
+    CLI->>Runner: new ExtensionRunner(extensions, runtime)
+    CLI->>Sess: createAgentSession(...)
+    Sess->>Runner: bindCore(actions, contextActions, providerActions)
+    Runner->>Runner: flush pendingProviderRegistrations
+    Runner->>Runner: 替换 runtime.* 桩为真实 handler
+    CLI->>Runner: bindCommandContext(...) (interactive only)
+
+    Note over Runner: ready —— 事件开始流动
+
+    Sess->>Runner: emit session_start
+    Sess->>Runner: emit before_agent_start, tool_call, ...
+    CLI->>Runner: emit session_shutdown on exit`} />
+
+## Memory 和 sub-agent：是 pattern，不是 API
+
+研究文档明确指出两点重要的"诚实声明"：
+
+- **Sub-agent 不是 first-class API**——pi 没有 `pi.registerSubAgent()`。
+  实现方式是写一个普通 `pi.registerTool`，在 `execute()` 里
+  `spawn("pi", ["--mode", "json", "-p", task])`，自己 parse 子进程
+  的 JSON 事件流。`examples/extensions/subagent/index.ts` 是参考实现。
+- **Memory 也不是 API**——pi 自动从 cwd 往上走找 `AGENTS.md`（首选）
+  或 `CLAUDE.md` 直到 git root，外加全局
+  `~/.pi/agent/AGENTS.md`，把它们拼到 system prompt 的 `# Project
+  Context` 段下。扩展要"加 memory"就在 `before_agent_start` 事件里
+  返回 `{ systemPrompt: <event.systemPrompt + 你的扩充> }`，或在
+  `resources_discover` 里多吐几个文件路径。没有 `pi.memory.*` 命名
+  空间。
+
+明白这两点，你就能看懂为什么扩展点速查表里这俩条目长得跟其他不一样。
+
+## 一次扩展驱动的 turn
+
+下面这段事件流来自一个真实场景：扩展在 `tool_call` 上拦截了 `bash`
+的危险命令，又在 `tool_result` 上给输出加了时间戳。注意 hook 是怎么
+夹在 `tool_execution_start` 和 `tool_execution_end` 之间运行的：
+
+<EventReplay />
+
+## Provider 注册时机
+
+<Quiz
+  question="在事件 handler 里调用 pi.registerProvider('acme', {...})，新 provider 是当 session 立刻可用，还是要 /reload？factory 函数里调用呢？"
+  options={[
+    { label: "两种情况都需要 /reload", explanation: "事件 handler 阶段 runner 已经 bindCore() 完毕，registerProvider 是直通 ModelRegistry 的。" },
+    { label: "事件 handler 立刻生效；factory 里调用会先排队，bindCore() 时 flush，最终也都在同一 session 生效", correct: true, explanation: "正解。runner.ts:278-313 是 flush 逻辑，runner.ts:299-305 是 bindCore 后替换的真实 registerProvider。" },
+    { label: "事件 handler 里调用要 /reload，factory 里调用立刻生效", explanation: "反了。factory 在 bindCore 之前跑，所以是 factory 里的调用要被 queue。" },
+    { label: "不管什么时候调用都立刻生效", explanation: "factory 阶段 runtime 上的 registerProvider 是个 push-to-queue 桩——只是看起来生效了。" }
+  ]}
+/>
+
+## 11 个扩展点的速查
+
+本章只画了"骨架 + pattern"。每个扩展点的 API 签名、源码位置、可运行
+示例和练习入口在专门的速查页：
+
+[→ 跳到 11 个扩展点速查](/concepts/extension-points)

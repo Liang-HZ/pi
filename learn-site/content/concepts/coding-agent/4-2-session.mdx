@@ -1,0 +1,120 @@
+---
+title: Session 管理
+badge: §4.2 · packages/coding-agent
+subtitle: JSONL 落盘、resume / fork、压缩 —— 一个 session 的生命周期
+accentFrom: "#f59e0b"
+accentTo: "#ef4444"
+replay: "04-edit-file-session"
+---
+
+pi 的每次对话都落到磁盘：
+`~/.pi/agent/sessions/--<cwd>--/<timestamp>_<uuid>.jsonl`，一行一个 entry，
+append-only。这条文件就是 session 的真相源——`/resume`、`/fork`、`/tree`
+全是从它重建出来的。
+
+## Entry 模型
+
+`SessionManager` 维护三样东西：entry 树（v3 格式给每行加 `id` / `parentId`
+来支持原地分支）、当前 leaf 指针、JSONL writer。entry 的类型是带标签
+的联合：`message` / `custom` / `customMessage` / `compaction` /
+`branchSummary` / `session_info` / `model_change` / `thinking_level_change`
+/ `label`。`AgentSession` 订阅底层 `Agent` 的事件，把每个事件翻译成
+对应 entry 然后 append。
+
+`appendCustomEntry` 是扩展的"持久化口子"——`pi.appendEntry()` 调用就
+最终落到这里：
+
+<SourceLink
+  file="packages/coding-agent/src/core/session-manager.ts"
+  lines="816-916"
+  caption="_appendEntry / appendMessage / appendCustomEntry / appendSessionInfo"
+/>
+
+## --session / --resume / --continue / --fork / --no-session
+
+启动时这五个 flag 解析成同一个 `SessionManager`——可能是新文件、
+从已有文件重建、内存版（`--no-session`），或者从某个 entry id 分叉
+出去的 forked manager：
+
+<SourceLink
+  file="packages/coding-agent/src/main.ts"
+  lines="213-284"
+  caption="createSessionManager 完整解析规则"
+/>
+
+## Agent ↔ SessionManager 的接线
+
+`AgentSession` 构造函数把 `Agent`（来自 `pi-agent-core`）和
+`SessionManager` 连起来——每个 `message_end` / `tool_call` / `tool_result`
+事件最终都进 manager。扩展 action `appendEntry` 在构造完成时绑到
+`appendCustomEntry`：
+
+<SourceLink
+  file="packages/coding-agent/src/core/agent-session.ts"
+  lines="232-356"
+  caption="constructor + boot"
+/>
+
+<SourceLink
+  file="packages/coding-agent/src/core/agent-session.ts"
+  lines="2151-2153"
+  caption="pi.appendEntry → appendCustomEntry 的最终绑定"
+/>
+
+## 生命周期状态机
+
+Session 不只是"开 / 关"。它会在以下事件之间游走：
+
+<Mermaid chart={`stateDiagram-v2
+    [*] --> Resolved: parseArgs
+    Resolved --> Created: SessionManager.create(cwd)
+    Resolved --> Opened: --session / --resume / --continue
+    Resolved --> Forked: --fork
+    Resolved --> Ephemeral: --no-session
+
+    Created --> Active
+    Opened --> Active
+    Forked --> Active
+    Ephemeral --> Active
+
+    Active --> Active: appendMessage / appendCustomEntry
+    Active --> Compacting: contextTokens > window - reserve
+    Compacting --> Active: 写 CompactionEntry, 拼接 summary
+    Active --> Branched: /tree (BranchSummaryEntry)
+    Branched --> Active
+    Active --> Switched: /new or /resume
+    Switched --> Active: emit session_shutdown 然后 session_start
+    Active --> [*]: Ctrl+C / Ctrl+D (session_shutdown)`} />
+
+## 压缩（compaction）
+
+当 `contextTokens > contextWindow - reserveTokens`（默认 reserve 是
+16384）时，pi 从最新 entry 往前回溯，直到累积 `keepRecentTokens`
+（默认 20k），把"前面那段"喂给 LLM 让它生成结构化 summary，写入
+`CompactionEntry { firstKeptEntryId, summary }`。下次加载时，落在
+`firstKeptEntryId` 之前的 entry 自动被替换成那段 summary——LLM 看到的
+context 是连贯的，磁盘上的 JSONL 还是完整的。
+
+扩展可以拦截这步：`session_before_compact` 返回
+`{ compaction: { summary, ... } }` 就把 LLM 调用整个跳过。
+
+## 真实 session 流
+
+下面是一段 "读 README → 改一行 → /resume" 的 session 事件回放。
+注意 `appendCustomEntry` 的痕迹（如果某个扩展用 `pi.appendEntry`
+存了状态，会在事件流里以 `custom` 类型出现，但**不进 LLM 的 context**——
+它们只是扩展自己的存档）：
+
+<EventReplay />
+
+## 状态重建的正确姿势
+
+<Quiz
+  question="你写一个扩展，每次 tool_call 给计数器 +1，并用 pi.appendEntry('my-counter', { n }) 落盘。session_start 时怎么把上次的 n 读回来？"
+  options={[
+    { label: "ctx.sessionManager.getEntries() 拿全部 entry，找最后一个 customType === 'my-counter' 的", explanation: "getEntries() 会返回所有分支的 entry，包括被 abandoned 的 fork——你会读到旧值。" },
+    { label: "ctx.sessionManager.getBranch() 拿当前分支的 entry，找最后一个 customType === 'my-counter' 的", correct: true, explanation: "正解。getBranch() 只返回当前 leaf 往根回溯的链，fork 不会污染。entries.md:1429-1438 有同款例子。" },
+    { label: "fs.readFile 直接读 JSONL 文件自己 parse", explanation: "能跑但绕开了 manager 的分支视图——你又得自己处理 parentId 链。" },
+    { label: "在 session_shutdown 时把 n 写到 ~/.pi/state.json，session_start 再读回来", explanation: "可以，但这样状态就脱离了 session——/fork 出来的两个分支会共用一个全局 n，不是你想要的。" }
+  ]}
+/>

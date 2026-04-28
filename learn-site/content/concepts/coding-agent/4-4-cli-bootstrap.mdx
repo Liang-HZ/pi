@@ -1,0 +1,118 @@
+---
+title: CLI 启动链路
+badge: §4.4 · packages/coding-agent
+subtitle: args → 配置 → provider 解析 → agent 实例化 → REPL/RPC 模式 —— 启动的代码地图
+accentFrom: "#f59e0b"
+accentTo: "#ef4444"
+replay: "01-anthropic-text-stream"
+---
+
+`packages/coding-agent/src/cli.ts` 只有一行：把 `process.argv.slice(2)`
+扔给 `main()`。真正的启动流水线在 `src/main.ts:421-729`，是 pi 全部
+启动逻辑的"代码地图"——读懂这段，pi 的 wiring 就一目了然。
+
+## 七步流水线
+
+启动按顺序做这些事：
+
+1. **Pre-flight + flag 解析**——`parseArgs(args)` 一次扫完 argv，建出
+   typed `Args`，外加 `unknownFlags` map（保留给扩展注册的 flag）。
+   未知长 flag 默认吃掉下一个参数，除非那参数以 `-` 或 `@` 开头。
+2. **模式解析**——`resolveAppMode(parsed, stdin.isTTY)` 选 `interactive`
+   / `print` / `json` / `rpc`。stdin 被 pipe 时 `interactive` 自动降级
+   到 `print`。
+3. **迁移 + 设置**——`runMigrations(cwd)` 处理 auth / 路径迁移；
+   `SettingsManager.create(cwd, agentDir)` 合并项目和全局设置。
+4. **Session**——`createSessionManager(parsed, cwd, sessionDir,
+   settings)` 把 `--session` / `--resume` / `--continue` / `--fork` /
+   `--no-session` 解析成对应 manager（详见 §4.2）。如果交互模式下选了
+   一个不属于当前项目的 `--session`，pi 会问你要不要 fork。
+5. **Runtime 工厂**——`createAgentSessionRuntime(createRuntime, ...)`
+   封装 `createAgentSessionFromServices` + `createAgentSessionServices`，
+   后者通过 `DefaultResourceLoader` 加载扩展、skill、prompt 模板、
+   主题。`parsed.unknownFlags` 在这里灌进扩展 runtime 的 `flagValues`。
+6. **模型解析**——`buildSessionOptions(parsed, scopedModels, ...)`
+   按"CLI 显式 → scoped models → 保存的默认值"顺序选模型。支持
+   `--model openai/gpt-4o:high` 这种 `provider/id:thinking` 简写。
+7. **模式分发**——RPC 走 `runRpcMode(runtime)`；交互模式 `new
+   InteractiveMode(runtime, ...).run()`；print/json 走
+   `runPrintMode(runtime, ...)`。
+
+`main` 在解析前还会拦掉一组短路径子命令：`pi install / remove / update
+/ list / config`（通过 `handlePackageCommand` / `handleConfigCommand`），
+以及 `--version` / `--export <session>` / `--list-models` / `--help`。
+
+## 三个 SourceLink 锚点
+
+`main()` 是入口——读它就能从顶到底走一遍：
+
+<SourceLink
+  file="packages/coding-agent/src/main.ts"
+  lines="421-729"
+  caption="main(args) —— 完整启动序列"
+/>
+
+`parseArgs` 是 argv → typed `Args` 的窄通道，也是扩展 flag 落进
+`unknownFlags` 的地方：
+
+<SourceLink
+  file="packages/coding-agent/src/cli/args.ts"
+  lines="58-187"
+  caption="parseArgs：内置 flag 强类型化、未知 flag 转交"
+/>
+
+`createAgentSession` 是 SDK 的对外口子——`main.ts` 和外部 SDK 用户
+共用同一份。模型 fallback、system prompt 拼接、`Agent` 实例化都在
+这里：
+
+<SourceLink
+  file="packages/coding-agent/src/core/sdk.ts"
+  lines="169-364"
+  caption="createAgentSession（library surface）"
+/>
+
+## 启动序列图
+
+下图把上面 7 步画成代码上的调用流。注意 `runner.bindCore` 出现在
+`createAgentSessionFromServices` 里——这就是 §4.3 讲的"扩展 factory
+里 queued 的 provider 在这一步 flush"的物理位置：
+
+<Mermaid chart={`flowchart TD
+    A[cli.ts] --> B[main.ts: main argv]
+    B --> C{handlePackageCommand?}
+    C -->|yes| Z1[exit]
+    C -->|no| D[parseArgs args -> Args]
+    D --> E[resolveAppMode parsed,isTTY]
+    E --> F[runMigrations cwd]
+    F --> G[SettingsManager.create]
+    G --> H[createSessionManager]
+    H --> I[createAgentSessionRuntime]
+    I --> I1[createAgentSessionServices: 加载扩展/skill/主题]
+    I1 --> I2[buildSessionOptions: 选模型 + thinking + tools]
+    I2 --> I3[createAgentSessionFromServices: new Agent + AgentSession]
+    I3 --> I4[runner.bindCore + flush queued providers]
+    I --> J{appMode}
+    J -->|rpc| K1[runRpcMode]
+    J -->|interactive| K2[InteractiveMode.run]
+    J -->|print or json| K3[runPrintMode]`} />
+
+## 一次冷启动 + 第一条消息
+
+下面这段事件流回放从命令行回车那一刻开始的事件：扩展加载、
+session 写第一行 entry、第一次 `before_provider_request`、
+第一个 `text` chunk。它和 §2 的 anthropic stream 是同一段录音，但
+这次你能识别出每个事件分别由 pipeline 哪一步触发：
+
+<EventReplay />
+
+## 扩展 flag 的传递
+
+<Quiz
+  question="用户运行 pi --plan -p 'draft a README'，--plan 是某扩展通过 pi.registerFlag('plan', { type: 'boolean' }) 注册的。它的值在 main.ts 哪一步进到扩展，扩展又怎么读？"
+  options={[
+    { label: "parseArgs 里识别到所有已注册的 flag 并 typed 进 Args；扩展用 ctx.args.plan 读", explanation: "parseArgs 解析时还没加载扩展，根本不知道 --plan 存在。" },
+    { label: "parseArgs 把不认识的 long flag 塞进 unknownFlags；main.ts 把这个 map 当 extensionFlagValues 传给 createAgentSessionServices；扩展里用 pi.getFlag('plan')（或 '--plan'）读，runtime 对没注册的 flag 返回 undefined", correct: true, explanation: "正解。args.ts:165-178 是 unknownFlags 的产出，main.ts:526 是传入处，loader.ts:201-219 是 registerFlag/getFlag。" },
+    { label: "扩展自己 process.argv.slice(2) 再 parse 一次", explanation: "技术上能跑，但 pi 已经把 unknownFlags 整理好了——绕过它会让 --no-tools 这种全局 flag 被你重复处理。" },
+    { label: "通过 pi.events 订阅 'flag:plan' 事件", explanation: "没有这种事件，flag 是请求-响应式的查询，不是 push 模型。" }
+  ]}
+/>
