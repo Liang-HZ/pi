@@ -1,0 +1,13 @@
+{
+  "name": "extend-pi-pre-hook",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "description": "pi extension: pre-tool-call hook that masks emails and sk-* api keys in tool args.",
+  "dependencies": {
+    "@mariozechner/pi-coding-agent": "file:../../../../packages/coding-agent"
+  },
+  "devDependencies": {
+    "@types/node": "^22"
+  }
+}

@@ -1,0 +1,129 @@
+---
+title: "实操：pre-event hook（参数脱敏）"
+badge: "实操 2 · pre-hook"
+subtitle: "在 tool 真正执行前，原地改 event.input 把邮箱和 sk-* key 抹掉"
+accentFrom: "#f59e0b"
+accentTo: "#ef4444"
+replay: "04-edit-file-session"
+prev: "/exercises/extend-pi/tool"
+prevLabel: "上一步：自定义 tool"
+next: "/exercises/extend-pi/post-hook"
+nextLabel: "下一步：post-event hook"
+---
+
+## 场景
+
+LLM 不小心把你贴进去的密钥又原样塞进了 `bash echo "..."`。或者你
+有个自写的 HTTP fetcher，不希望它真的拿着 raw key 上路。pre-event
+hook 在 tool **真正执行前**跑，可以做两件事：
+
+1. **改参数** —— 直接 `event.input.command = ...` 原地写。下游
+   tool 看到的是改完的版本。
+2. **拒绝执行** —— `return { block: true, reason }`。
+
+这一节做一个最小的 PII 脱敏 hook：扫所有 tool 的所有字符串参数，
+把邮箱和 `sk-*` 风格的 API key 替换掉。
+
+## API 速览
+
+`tool_call` 事件有 8 个 typed 子类型（`bash` / `read` / `edit` / `write`
+/ `grep` / `find` / `ls` / 自定义）：
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="680-739"
+  caption="ToolCallEvent 联合类型 —— event.input 是可变的"
+/>
+
+返回值 schema：
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="891-895"
+  caption="ToolCallEventResult —— { block?, reason? }"
+/>
+
+注意官方文档明说："`event.input` is mutable. Mutate it in place to
+patch tool arguments before execution. Later `tool_call` handlers
+see earlier mutations."
+
+## 代码
+
+<Diff
+  filename="exercises/extend-pi/pre-hook/index.ts"
+  lang="ts"
+  after={`import type { ExtensionAPI, ToolCallEvent } from "@mariozechner/pi-coding-agent";
+
+const EMAIL_RE = /[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+/g;
+const APIKEY_RE = /\\bsk-[A-Za-z0-9_-]{16,}\\b/g;
+
+function maskString(s: string): string {
+  return s.replace(APIKEY_RE, "sk-MASKED").replace(EMAIL_RE, "***@***");
+}
+
+function maskValue(v: unknown): unknown {
+  if (typeof v === "string") return maskString(v);
+  if (Array.isArray(v)) return v.map(maskValue);
+  if (v && typeof v === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) out[k] = maskValue(val);
+    return out;
+  }
+  return v;
+}
+
+function maskInPlace(input: Record<string, unknown>) {
+  for (const k of Object.keys(input)) input[k] = maskValue(input[k]);
+}
+
+export default function (pi: ExtensionAPI) {
+  pi.on("tool_call", async (event: ToolCallEvent) => {
+    maskInPlace(event.input as Record<string, unknown>);
+  });
+}`}
+/>
+
+要点：
+
+- **递归**：参数可能是嵌套对象/数组（比如 `edit` 的 `replace_all`
+  patch list），所以走 `maskValue` 不止 top-level。
+- **就地写**：`event.input` 是同一对象引用，下一个 hook 和最终
+  tool 都看得到。
+- **不 block**：纯改写，不返回 `{ block: true }` —— 想升级成"看到
+  密钥就拒绝"也只是改一行。
+
+## 加载与测试
+
+<TerminalPlayback
+  command="pi -e ./index.ts"
+  output={`[ext] loaded extend-pi-pre-hook/index.ts (1 handler: tool_call)
+> Run \`bash\` with the command:
+  echo "contact ada@example.com with key sk-test123456789012345 please"
+
+> bash echo "contact ***@*** with key sk-MASKED please"
+  ✓ contact ***@*** with key sk-MASKED please
+
+(注意 tool-call 渲染行里显示的就是已脱敏版本 —— 真实 stdout 也是)`}
+/>
+
+## 小测验
+
+<Quiz
+  question="你 pre-hook 里 mutate 了 event.input.command。同一会话里另一个扩展也注册了 tool_call hook，它能看到你改完的值吗？"
+  options={[
+    { label: "看不到 —— 每个 hook 拿到的是独立的 deep clone", explanation: "不对。types.ts 显式注释 'Later tool_call handlers see earlier mutations'。" },
+    { label: "看得到 —— event.input 是同一个对象引用，later handlers 看到 earlier mutations", correct: true, explanation: "正解。see types.ts 728: 'event.input is mutable. Mutate it in place ... Later tool_call handlers see earlier mutations.'" },
+    { label: "只有 return 了新对象才会被链式传递", explanation: "返回类型是 { block?, reason? } —— 没有 'return new input' 这条路。改写就是原地改。" },
+    { label: "block 之后 mutation 仍然生效", explanation: "block: true 直接终止 tool 执行，后面的事都没意义了。" }
+  ]}
+/>
+
+## 变体
+
+- **拒绝而不是脱敏**：发现 `sk-*` 直接 `return { block: true,
+  reason: "API key in tool args" }`，让用户重新发指令。
+- **审计 log**：在 mutation 之前把原始 `event.input` 写到一份 audit
+  JSONL（`pi.appendEntry("audit", event.input)` —— LLM 看不到，仅供
+  事后查）。
+- **更激进的 PII**：扩到信用卡、电话号、JWT。注意正则 false-positive
+  会让 LLM 以为某些工作丢了细节。
