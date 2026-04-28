@@ -1,0 +1,196 @@
+---
+title: "实操：跨会话 memory（USER.md）"
+badge: "实操 2 · memory"
+subtitle: "before_agent_start 前置 ~/.pi/memory/USER.md，agent_end 抓 TODO/remember 回写"
+accentFrom: "#f59e0b"
+accentTo: "#ef4444"
+replay: "04-edit-file-session"
+prev: "/exercises/extend-pi/sub-agent"
+prevLabel: "上一步：sub-agent 模式"
+next: "/exercises/extend-pi/skill"
+nextLabel: "下一步：skill 包"
+---
+
+> **诚实说明：memory 不是 first-class API。** pi 里没有
+> `pi.memory.*` 命名空间。"memory" 是两个东西的组合：
+>
+> 1. resource-loader 自动从 `cwd` 走到 git root 收集
+>    `AGENTS.md` / `CLAUDE.md` 拼到 system prompt 的 `# Project
+>    Context`（packages/coding-agent/src/core/resource-loader.ts:76-112）。
+> 2. `before_agent_start` 事件让你 **替换** systemPrompt，往里
+>    塞任何东西。
+>
+> 这一节做"用户级"memory 的第二件事：把 `~/.pi/memory/USER.md`
+> 每个 turn 前置进 system prompt，跨项目持久。
+
+## 场景
+
+你有一些"无论在哪个项目都该记得"的事实：
+
+- 我的 git 邮箱是 ...
+- 我偏好 tabs over spaces
+- 我现在在做 X 项目，重点是 latency
+
+`AGENTS.md` 是项目级、随仓库走的 —— 不适合放这些。pi 也支持
+`~/.pi/agent/AGENTS.md`，但那是个全局的 markdown，没法做"agent 学
+会一个新事实就追加"的动态行为。
+
+这一节的扩展同时管两侧：
+- **读侧**：每次 turn 前把 `~/.pi/memory/USER.md` 拼进 system prompt
+- **写侧**：turn 结束时扫 assistant 消息里的 `TODO:` / `remember:`
+  行，append 回 USER.md
+
+## API 速览
+
+`before_agent_start` 是 turn 启动前的最后一个 hook，可以重写
+systemPrompt：
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="544-550"
+  caption="BeforeAgentStartEvent —— prompt + systemPrompt 都暴露出来"
+/>
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="911-915"
+  caption="BeforeAgentStartEventResult —— 返回 { systemPrompt } 替换"
+/>
+
+resource-loader 那边的 AGENTS.md 走法 —— 这里的 hook 是它的"用户层
+补丁"：
+
+<SourceLink
+  file="packages/coding-agent/src/core/resource-loader.ts"
+  lines="76-112"
+  caption="loadProjectContextFiles —— pi 自动收集 AGENTS.md 的实现"
+/>
+
+`agent_end` 拿到完整 messages 数组，可以从尾巴回扫到最后一条
+assistant：
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="557-561"
+  caption="AgentEndEvent —— messages 是 turn 结束时的完整数组"
+/>
+
+## 代码
+
+<Diff
+  filename="exercises/extend-pi/memory/index.ts"
+  lang="ts"
+  after={`import { existsSync, mkdirSync } from "node:fs";
+import { appendFile, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type { AgentEndEvent, ExtensionAPI } from "@mariozechner/pi-coding-agent";
+
+const MEMORY_PATH = join(homedir(), ".pi", "memory", "USER.md");
+const HEADER = "# User Memory (~/.pi/memory/USER.md)";
+
+async function readMemory(): Promise<string | null> {
+  try {
+    const text = (await readFile(MEMORY_PATH, "utf8")).trim();
+    return text.length > 0 ? text : null;
+  } catch { return null; }
+}
+
+function extractAssistantText(event: AgentEndEvent): string {
+  for (let i = event.messages.length - 1; i >= 0; i--) {
+    const m = event.messages[i];
+    if (m.role !== "assistant") continue;
+    const c = m.content;
+    if (typeof c === "string") return c;
+    if (Array.isArray(c)) {
+      return c
+        .filter((p): p is { type: "text"; text: string } => p && (p as { type: string }).type === "text")
+        .map((p) => p.text).join("\\n");
+    }
+  }
+  return "";
+}
+
+const LEARNING_RE = /^\\s*(?:TODO[:\\-]?|remember[:\\-])\\s*(.+)$/im;
+
+function extractLearnings(text: string): string[] {
+  const out: string[] = [];
+  for (const line of text.split("\\n")) {
+    const m = LEARNING_RE.exec(line);
+    if (m) out.push(m[1].trim());
+  }
+  return out;
+}
+
+export default function (pi: ExtensionAPI) {
+  pi.on("before_agent_start", async (event) => {
+    const memory = await readMemory();
+    if (!memory) return;
+    return { systemPrompt: \`\${HEADER}\\n\\n\${memory}\\n\\n\${event.systemPrompt}\` };
+  });
+
+  pi.on("agent_end", async (event) => {
+    const learnings = extractLearnings(extractAssistantText(event));
+    if (learnings.length === 0) return;
+    if (!existsSync(dirname(MEMORY_PATH))) mkdirSync(dirname(MEMORY_PATH), { recursive: true });
+    const stamp = new Date().toISOString();
+    const block = \`\\n<!-- learning \${stamp} -->\\n\${learnings.map((l) => \`- \${l}\`).join("\\n")}\\n\`;
+    try { await appendFile(MEMORY_PATH, block, "utf8"); } catch { /* best-effort */ }
+  });
+}`}
+/>
+
+设计决策：
+
+1. **每 turn 都重读** —— memory 文件不大，每次几百 bytes 的 IO 不
+   值得 cache。好处是你随时可以手动改 USER.md，下个 turn 就生效。
+2. **append-only**：从来不重写 USER.md，只 append。失误的"learning"
+   留下来当事故记录，比 silent overwrite 安全。
+3. **正则启发式抓 learning**：故意不调 LLM —— 那会再花一轮 token，
+   而且容易跟主 agent 的判断 conflict。 `TODO:` / `remember:` 是
+   用户/agent 的共识 marker。
+
+## 加载与测试
+
+<TerminalPlayback
+  command="mkdir -p ~/.pi/memory && echo 'I prefer TypeScript over JavaScript.' > ~/.pi/memory/USER.md && pi -e ./index.ts"
+  output={`[ext] loaded extend-pi-memory/index.ts (2 handlers: before_agent_start, agent_end)
+> Tell me, in one sentence, what language I prefer. Then say:
+  "remember: the user wants tabs not spaces."
+
+You prefer TypeScript over JavaScript.
+
+remember: the user wants tabs not spaces.
+
+[after agent_end]
+$ tail -n 4 ~/.pi/memory/USER.md
+I prefer TypeScript over JavaScript.
+
+<!-- learning 2025-04-28T10:30:11.234Z -->
+- the user wants tabs not spaces.`}
+/>
+
+## 小测验
+
+<Quiz
+  question="你 before_agent_start 返回了 { systemPrompt }，同时第二个扩展也注册了 before_agent_start 也返回了 { systemPrompt }。最后真实送给 LLM 的 system prompt 是哪个？"
+  options={[
+    { label: "第一个扩展的 —— first-write-wins", explanation: "不是。pi 把多个 systemPrompt 返回值链式串联（chained），而不是丢弃后者。" },
+    { label: "两个扩展返回的 systemPrompt 会被链式串联，每个 hook 看到的 event.systemPrompt 是上一个改完的版本", correct: true, explanation: "正解。types.ts:911-915 的注释明说 'If multiple extensions return this, they are chained.' —— 跟 tool_call 的 mutation chain 是同一种语义。" },
+    { label: "随机选一个，看运行顺序", explanation: "扩展加载顺序是确定的（global → project → CLI），不是 random，但 chain 不是 random pick。" },
+    { label: "agent 抛错，因为多个 hook 不能改同一个字段", explanation: "并不会冲突，是设计成可叠加的。" }
+  ]}
+/>
+
+## 变体
+
+- **从 markdown 文件树读**：把 `~/.pi/memory/USER.md` 换成
+  `~/.pi/memory/*.md` glob，把所有文件 join 进去 —— 主题分文件
+  比一个大文件好维护。
+- **触发式持久**：把 "TODO/remember 抓行" 替换成扫
+  `<learning>...</learning>` XML 标签 —— 更显式，LLM 写起来也
+  专门一些。
+- **替换 `resources_discover`**：你也可以走 `resources_discover`
+  事件返回 `{ promptPaths: ["~/.pi/memory/USER.md"] }`，让 pi 把
+  这个文件像 AGENTS.md 一样自动并入。比手写 systemPrompt 更原生，
+  但失去了"动态构造 prompt"的灵活度。

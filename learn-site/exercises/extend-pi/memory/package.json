@@ -1,0 +1,13 @@
+{
+  "name": "extend-pi-memory",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "description": "pi extension: cross-session memory via before_agent_start. Loads ~/.pi/memory/USER.md, optionally appends learnings on agent_end.",
+  "dependencies": {
+    "@mariozechner/pi-coding-agent": "file:../../../../packages/coding-agent"
+  },
+  "devDependencies": {
+    "@types/node": "^22"
+  }
+}
