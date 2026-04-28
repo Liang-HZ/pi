@@ -1,0 +1,13 @@
+{
+  "name": "extend-pi-post-hook",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "description": "pi extension: post-event hook that appends a one-line summary of every assistant message to CHANGELOG.md.",
+  "dependencies": {
+    "@mariozechner/pi-coding-agent": "file:../../../../packages/coding-agent"
+  },
+  "devDependencies": {
+    "@types/node": "^22"
+  }
+}

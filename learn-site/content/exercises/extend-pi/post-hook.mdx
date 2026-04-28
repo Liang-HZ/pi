@@ -1,0 +1,137 @@
+---
+title: "实操：post-event hook（changelog）"
+badge: "实操 2 · post-hook"
+subtitle: "在每条 assistant 消息结束后，把首行追加到 CHANGELOG.md"
+accentFrom: "#f59e0b"
+accentTo: "#ef4444"
+replay: "04-edit-file-session"
+prev: "/exercises/extend-pi/pre-hook"
+prevLabel: "上一步：pre-event hook"
+next: "/exercises/extend-pi/provider"
+nextLabel: "下一步：自定义 provider"
+---
+
+## 场景
+
+你在某个项目里 vibe-code 一整个下午，结束时回头想看："今天我让
+agent 干了啥？"翻 session JSONL 太重，加一行 changelog 又懒得手动
+打。post-event hook 在这里恰好够用：每次 assistant 说完话，把首行
+（最多 120 字符）写进项目根的 `CHANGELOG.md`。
+
+副作用是 daily standup 自动生成。
+
+## API 速览
+
+需求里说"after_assistant_message"，但 pi 的事件命名是 `message_end`
+（对所有 message 触发：user / assistant / toolResult），按
+`event.message.role` 过滤。
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="592-595"
+  caption="MessageEndEvent —— 所有 message 结束都触发"
+/>
+
+`message_end` handler 的注册签名（无返回值，纯通知）：
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="1018-1018"
+  caption="pi.on('message_end', handler) overload"
+/>
+
+ExtensionContext 里的 `cwd` 就是当前会话的工作目录：
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="985-1211"
+  caption="ExtensionAPI / ExtensionContext —— ctx.cwd, ctx.hasUI, ctx.ui.notify"
+/>
+
+## 代码
+
+<Diff
+  filename="exercises/extend-pi/post-hook/index.ts"
+  lang="ts"
+  after={`import { appendFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { ExtensionAPI, MessageEndEvent } from "@mariozechner/pi-coding-agent";
+
+const CHANGELOG = "CHANGELOG.md";
+
+function firstLine(text: string): string {
+  for (const raw of text.split("\\n")) {
+    const t = raw.trim();
+    if (t) return t.length > 120 ? \`\${t.slice(0, 117)}...\` : t;
+  }
+  return "";
+}
+
+function extractAssistantText(event: MessageEndEvent): string {
+  if (event.message.role !== "assistant") return "";
+  const c = event.message.content;
+  if (typeof c === "string") return c;
+  if (!Array.isArray(c)) return "";
+  return c
+    .filter((p): p is { type: "text"; text: string } => p && (p as { type: string }).type === "text")
+    .map((p) => p.text)
+    .join("\\n");
+}
+
+export default function (pi: ExtensionAPI) {
+  pi.on("message_end", async (event, ctx) => {
+    const summary = firstLine(extractAssistantText(event));
+    if (!summary) return;
+
+    const stamp = new Date().toISOString();
+    const line = \`- \${stamp} \${summary}\\n\`;
+    try {
+      await appendFile(join(ctx.cwd, CHANGELOG), line, "utf8");
+    } catch (err) {
+      if (ctx.hasUI) ctx.ui.notify(\`changelog hook: \${(err as Error).message}\`, "warning");
+    }
+  });
+}`}
+/>
+
+三个工程性细节：
+
+1. **过滤 role**：`message_end` 也对 user/toolResult 触发，不过
+   filter 节省一次 file write。
+2. **吞异常**：post-hook 如果让异常往上冒会污染下一次事件分发；这
+   类幂等的纸面活儿，try-catch + UI notify 就够。
+3. **首行 + 截断**：assistant 消息可能很长。第一非空行是最常见的
+   "总结句"（user-facing answer），其它细节不该污染 changelog。
+
+## 加载与测试
+
+<TerminalPlayback
+  command="cd /tmp/demo && pi -e /path/to/extend-pi/post-hook/index.ts"
+  output={`[ext] loaded extend-pi-post-hook/index.ts (1 handler: message_end)
+> What is 2 + 2? Reply in one short sentence.
+2 + 2 equals 4.
+
+$ cat CHANGELOG.md
+- 2025-04-28T10:30:11.234Z 2 + 2 equals 4.`}
+/>
+
+## 小测验
+
+<Quiz
+  question="你 message_end handler 里抛了一个异常（比如磁盘满了 appendFile reject）。pi 会怎么处理？"
+  options={[
+    { label: "整个 session 崩溃，需要 /resume", explanation: "ExtensionRunner 会捕获 handler 异常并把它收集到 errors 列表，session 不崩。" },
+    { label: "异常被 ExtensionRunner 吞掉、session 继续，但你的 changelog 那一行就丢了", correct: true, explanation: "正解。runner 捕获异常作为 ExtensionError 记录但不传播。所以 hook 自己最好 try-catch，不然出错连 ctx.ui.notify 警告都给不到。" },
+    { label: "下一个 message_end 事件不会再触发你的 handler", explanation: "不会停掉 handler。runner 不会因为单次失败把你 unsubscribe。" },
+    { label: "agent 会 retry message", explanation: "message_end 是纯通知事件，不参与 agent 控制流。" }
+  ]}
+/>
+
+## 变体
+
+- **改成只记 turn 末尾**：换 `turn_end` 事件，每个 turn 一行，不会
+  混进 streaming 中间产物。
+- **结构化 JSON**：写 `.pi/changelog.jsonl` 一行一个 JSON
+  `{ts, role, summary}`，方便 `pi --export` 后续脚本消费。
+- **只记 user-facing 总结**：不抓 first line，而是 prompt LLM 最后
+  专门 emit 一个 `<summary>...</summary>`，hook 只挑 summary tag。
