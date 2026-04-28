@@ -11,7 +11,7 @@ export async function loadMDX<TFrontmatter extends Record<string, unknown> = Rec
   const raw = await fs.readFile(abs, "utf8");
   const { content, frontmatter } = await compileMDX<TFrontmatter>({
     source: raw,
-    options: { parseFrontmatter: true },
+    options: { parseFrontmatter: true, blockJS: false },
     components,
   });
   return { content, frontmatter };
