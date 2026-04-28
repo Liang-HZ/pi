@@ -1,0 +1,189 @@
+---
+title: "实操：自定义 provider（traced-openai）"
+badge: "实操 2 · provider"
+subtitle: "在 OpenAI completions 外面套一层：retry-with-jitter + X-Trace-Id 头"
+accentFrom: "#f59e0b"
+accentTo: "#ef4444"
+replay: "04-edit-file-session"
+prev: "/exercises/extend-pi/post-hook"
+prevLabel: "上一步：post-event hook"
+next: "/exercises/extend-pi/sub-agent"
+nextLabel: "下一步：sub-agent 模式"
+---
+
+## 场景
+
+OpenAI 的 API 偶尔抽风：网络 reset、5xx、限流 429。原生 client 把
+错误直接吐出来，你的 turn 就废了。你想做两件事：
+
+1. **重试**：transient 错误自动 retry，最多 3 次，指数退避 + jitter。
+2. **可观测**：每个请求带一个 `X-Trace-Id`，方便回头在网关日志里定位。
+
+不想自己重写一整个 OpenAI provider —— 直接 import 内置的
+`streamSimpleOpenAICompletions`，外面包一层 driver 就行。
+
+## API 速览
+
+`pi.registerProvider(name, config)`：
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="1192-1207"
+  caption="registerProvider 签名（with 详细 JSDoc）"
+/>
+
+ProviderConfig 有 4 种用法：替换 `models[]` / 改 `baseUrl` / 加 `oauth`
+/ 用 `streamSimple` 接管 stream。我们走最后一种：
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="1218-1270"
+  caption="ProviderConfig + ProviderModelConfig"
+/>
+
+注册时序细节在 ExtensionRunner.bindCore() ：factory 期注册被排队，
+bindCore 时 flush；运行时（事件 handler 里）注册立刻生效。
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/runner.ts"
+  lines="278-313"
+  caption="bindCore：flush pendingProviderRegistrations"
+/>
+
+## 代码
+
+<Diff
+  filename="exercises/extend-pi/provider/index.ts"
+  lang="ts"
+  after={`import { randomUUID } from "node:crypto";
+import {
+  type AssistantMessageEventStream,
+  type Context,
+  createAssistantMessageEventStream,
+  type Model,
+  type SimpleStreamOptions,
+  streamSimpleOpenAICompletions,
+} from "@mariozechner/pi-ai";
+import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+
+const MAX_ATTEMPTS = 3;
+const BASE_DELAY_MS = 400;
+const MAX_DELAY_MS = 4000;
+
+function delayWithJitter(attempt: number) {
+  const base = Math.min(BASE_DELAY_MS * 2 ** (attempt - 1), MAX_DELAY_MS);
+  return new Promise<void>((r) => setTimeout(r, base + Math.random() * base));
+}
+
+function isRetryable(reason: string | undefined, message: string) {
+  if (reason !== "error") return false;
+  return /(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|429|5\\d\\d)/i.test(message);
+}
+
+function streamTracedOpenAI(
+  model: Model<"openai-completions">,
+  context: Context,
+  options?: SimpleStreamOptions,
+): AssistantMessageEventStream {
+  const out = createAssistantMessageEventStream();
+  const traceId = randomUUID();
+  const headers = { ...(options?.headers ?? {}), "X-Trace-Id": traceId };
+  const innerOptions: SimpleStreamOptions = { ...options, headers };
+
+  (async () => {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      let sawError: { reason: string; message: string } | null = null;
+      const inner = streamSimpleOpenAICompletions(model, context, innerOptions);
+      try {
+        for await (const event of inner) {
+          if (event.type === "error" && attempt < MAX_ATTEMPTS) {
+            const message = (event.error?.errorMessage ?? "") as string;
+            if (isRetryable(event.reason, message)) {
+              sawError = { reason: event.reason ?? "error", message };
+              break;
+            }
+          }
+          out.push(event);
+        }
+      } catch (err) {
+        sawError = { reason: "error", message: (err as Error).message };
+      }
+      if (!sawError) { out.end(); return; }
+      await delayWithJitter(attempt);
+    }
+    out.end();
+  })();
+
+  return out;
+}
+
+export default function (pi: ExtensionAPI) {
+  pi.registerProvider("traced-openai", {
+    baseUrl: "https://api.openai.com/v1",
+    apiKey: "OPENAI_API_KEY",
+    api: "openai-completions",
+    streamSimple: streamTracedOpenAI,
+    models: [{
+      id: "gpt-4o-mini",
+      name: "GPT-4o mini (traced)",
+      reasoning: false,
+      input: ["text", "image"],
+      cost: { input: 0.15, output: 0.6, cacheRead: 0.075, cacheWrite: 0 },
+      contextWindow: 128_000,
+      maxTokens: 16_384,
+    }],
+  });
+}`}
+/>
+
+四个关键细节：
+
+1. **streamSimple 不是 async 函数**，是同步返回一个 stream object；
+   异步逻辑塞进 IIFE 里 push 事件就行。
+2. **不要把 retry 写成"每次错都重试"** —— `error` 事件里看
+   `reason` 和 message 内容，认得出 transient 才重试。否则你把
+   "API key 错了" 也 retry 三次。
+3. **headers 在 SimpleStreamOptions 里**，不是在 model 上。每次调
+   都给一个新 traceId。
+4. **factory 期注册** → 进 `pendingProviderRegistrations`；bindCore
+   时 flush。所以 `pi --list-models` 能看到 `traced-openai/gpt-4o-mini`
+   是因为 flush 在 list 之前。
+
+## 加载与测试
+
+<TerminalPlayback
+  command="OPENAI_API_KEY=sk-... pi --list-models | grep traced"
+  output={`traced-openai/gpt-4o-mini  -  GPT-4o mini (traced)`}
+/>
+
+<TerminalPlayback
+  command={`pi --model traced-openai/gpt-4o-mini -p "Reply with the word OK and nothing else."`}
+  output={`OK`}
+/>
+
+想看 retry 真的工作？开个本地代理（mitmproxy / charles）拦截
+`api.openai.com`，第一次 502，第二次放过 —— 你应该看到 turn 仍
+然成功结束（前提是抓到的是 streaming 期间 error，而不是连接前
+的拒绝）。
+
+## 小测验
+
+<Quiz
+  question="你在某个 /command handler 里调用 pi.registerProvider('acme', {...})。这个 provider 在当前 session 立刻可见吗？"
+  options={[
+    { label: "需要 /reload 才能生效", explanation: "factory 期之外的注册不需要 reload。看 runner.ts:299-305 的真实 binding。" },
+    { label: "立刻生效，命令退出后下次 setModel('acme/...') 直接能选", correct: true, explanation: "正解。bindCore 完成后 runtime.registerProvider 被替换成直通 ModelRegistry 的实现，运行时调用立刻生效。factory 期调用才会进 pendingProviderRegistrations 队列。" },
+    { label: "完全无效 —— provider 只能在 factory 注册", explanation: "可以在 runtime 任意地方注册，包括 event handler 和命令 handler。" },
+    { label: "立刻生效但下个 turn 就忘了", explanation: "ModelRegistry 是 process-level 状态，不会跨 turn 清空。" }
+  ]}
+/>
+
+## 变体
+
+- **OAuth 接管**：加 `oauth: { name, login, refreshToken, getApiKey }`
+  让 `/login traced-openai` 跑你自己的设备授权流。
+- **Anthropic 版本**：换成 `streamSimpleAnthropic`，api 改成
+  `anthropic-messages`。retry 逻辑不变。
+- **改 baseUrl 不接管 stream**：如果你只是想把请求转发到内网
+  proxy，`registerProvider("openai", { baseUrl: "https://proxy/v1" })`
+  一行就够 —— 不需要 `streamSimple`。

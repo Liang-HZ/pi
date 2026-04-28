@@ -1,0 +1,14 @@
+{
+  "name": "extend-pi-provider",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "description": "pi extension: a 'traced-openai' provider that wraps OpenAI completions, adds an X-Trace-Id header, and retries with jitter.",
+  "dependencies": {
+    "@mariozechner/pi-coding-agent": "file:../../../../packages/coding-agent",
+    "@mariozechner/pi-ai": "file:../../../../packages/ai"
+  },
+  "devDependencies": {
+    "@types/node": "^22"
+  }
+}
