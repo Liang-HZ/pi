@@ -1,0 +1,102 @@
+---
+title: 工具调用规范化
+badge: §2.3 · packages/ai
+subtitle: 各家工具调用格式不同，pi-ai 怎么把它们规范成同一组事件
+accentFrom: "#818cf8"
+accentTo: "#22d3ee"
+replay: "03-tool-loop"
+---
+
+工具调用是 agent 的命脉。但每家 provider 的格式都不一样：Anthropic 是 `input_schema: { type: 'object', properties, required }`，OpenAI 是 `{ type: 'function', function: { name, parameters, strict } }`，Google 嵌在 `function_declarations` 里。流式 chunk 也不同：Anthropic 走 `input_json_delta` 单独事件，OpenAI 把 `arguments` 字符串 chunk 塞在 `tool_calls[i].function.arguments` 里。pi-ai 在这一层做了三件统一：tool 声明形状、流式片段累积、最终参数校验。
+
+## TypeBox 是 schema 通用语
+
+pi-ai 里一个工具就是 `{ name, description, parameters: TSchema }`，`TSchema` 是 [TypeBox](https://github.com/sinclairzx81/typebox) 的类型 — 因为 TypeBox 编译出的对象本身就是合法的 JSON Schema，不需要额外转换。每个 provider 的 `convertTools` 只是把同一份 schema 包一层 provider 特有的外壳：
+
+- **Anthropic**: 整体塞进 `input_schema`
+- **OpenAI Completions**: 塞进 `function.parameters`，并按 `compat.supportsStrictMode` 决定要不要带 `strict: true`
+
+<SourceLink file="packages/ai/src/types.ts" lines="215-227" caption="Tool<TParameters extends TSchema> + Context.tools" />
+
+<SourceLink file="packages/ai/src/providers/anthropic.ts" lines="867-883" caption="convertTools (Anthropic): TypeBox schema → input_schema" />
+
+<SourceLink file="packages/ai/src/providers/openai-completions.ts" lines="717-731" caption="convertTools (OpenAI): TypeBox schema → function.parameters + strict flag" />
+
+## 流式片段：追加 + 容错解析
+
+模型 emit `arguments` 是一个流式过程，JSON 是一段一段吐的。Anthropic 把每段 emit 成 `input_json_delta`，OpenAI 把每段塞在 `tool_calls[i].function.arguments` 字符串里。两者的处理模式完全相同：
+
+```
+partialJson += delta
+block.arguments = parseStreamingJson(partialJson)
+emit toolcall_delta { partial }
+```
+
+`parseStreamingJson` 是这一层的关键：先 `JSON.parse`（完整 JSON 最快），失败后 fallback 到 `partial-json` 库（容忍未闭合的 string / object / array），再失败就返回 `{}` — **永远返回一个对象，永远不返回 undefined**。
+
+<SourceLink file="packages/ai/src/utils/json-parse.ts" lines="10-28" caption="parseStreamingJson: JSON.parse 优先，partial-json fallback，永远返回对象" />
+
+<SourceLink file="packages/ai/src/providers/anthropic.ts" lines="345-394" caption="Anthropic 流式：input_json_delta → partialJson += delta → parseStreamingJson，toolcall_end 带最终 ToolCall" />
+
+<SourceLink file="packages/ai/src/providers/openai-completions.ts" lines="223-259" caption="OpenAI Completions：完全一样的模式，partialArgs + parseStreamingJson" />
+
+这一层保证了 UI 可以放心地在每个 `toolcall_delta` 上读 `event.partial.content[event.contentIndex].arguments` 来做 incremental 渲染（比如展示工具调用的参数 diff），不会因为 JSON 还没闭合而崩。
+
+> 例外：Google provider 一次 emit 完整 arguments，所以它只发一个 `toolcall_delta` 事件 — pi-ai 内部代码注释里有标注。
+
+<EventReplay />
+
+## ToolCall 是统一的内容块
+
+不管哪个 provider，最终落到 `AssistantMessage.content` 里的 `ToolCall` 结构都一样：
+
+<SourceLink file="packages/ai/src/types.ts" lines="159-165" caption="ToolCall content block — id / name / arguments / 可选 thoughtSignature（Google 专用）" />
+
+`thoughtSignature` 是 Google 特有的 opaque 签名，用来在多轮里复用 thinking context。pi-ai 把它放到统一结构里 — 调用方不需要知道它是什么，只要把 ToolCall 原样 append 回 context，下一轮 Google provider 就会把它解出来传回去。
+
+## 最终参数校验：你的活儿
+
+流式过程中 `arguments` 只是 best-effort parse，**没有 schema 校验**。校验是 `validateToolCall` 干的活，发生在 `toolcall_end` 之后：
+
+<SourceLink file="packages/ai/src/utils/validation.ts" lines="49-93" caption="validateToolCall: AJV 编译 TypeBox schema，coerceTypes: true；invalid 时抛多行错误信息" />
+
+它用 AJV `coerceTypes: true` 跑 — 模型偶尔会把 `"5"` 当 number，AJV 帮你 coerce 回去。invalid 时抛一个多行错误，**这个错误信息可以直接当作 toolResult 喂回去**（设 `isError: true`），让模型自我修复。
+
+注意：在 CSP 受限环境（比如浏览器扩展）里 AJV 不能 codegen，pi-ai 会静默禁用校验。`agentLoop` 自己处理这一切；如果你只用 `stream()` / `complete()`，要自己调 `validateToolCall`。
+
+## 全流程
+
+<Mermaid chart={`flowchart LR
+  A[Tool with TypeBox parameters] --> B{provider convertTools}
+  B -->|anthropic| C["{ name, description, input_schema }"]
+  B -->|openai-completions| D["{ type: function, function: { name, description, parameters, strict } }"]
+  C --> E[Provider SDK]
+  D --> E
+  E --> F[stream of arguments fragments]
+  F --> G["partialJson += delta"]
+  G --> H["block.arguments = parseStreamingJson(partialJson)"]
+  H --> I[event toolcall_delta carries partial parse]
+  I --> J{stream end?}
+  J -->|yes| K["toolcall_end with final ToolCall"]
+  K --> L[caller runs validateToolCall]
+  L -->|valid| M[execute tool -> push toolResult]
+  L -->|invalid| N["push toolResult with isError: true so model retries"]`} />
+
+<Quiz
+  question="mid-stream 你在 toolcall_delta 时读 event.partial.content[event.contentIndex].arguments，看到 { path: '/tmp/foo' }。关于 arguments 你能保证什么？"
+  options={[
+    {
+      label: "它是完全校验过的对象 — 已经按工具的 TypeBox schema 检查过",
+      correct: false,
+    },
+    {
+      label: "它是当前已收到的 JSON 的 best-effort 解析；字段可能缺失或截断，但 arguments 永远是一个对象（不会 undefined），AJV 校验只在 toolcall_end 之后调 validateToolCall 才发生",
+      correct: true,
+      explanation: "parseStreamingJson（utils/json-parse.ts:10-28）解析失败时永远返回 {}；providers/anthropic.ts:345-357 在每个 delta 都调它。AJV 只在 validateToolCall（utils/validation.ts:49-93）里跑 — agentLoop 之外要 caller 自己调。",
+    },
+    {
+      label: "在 toolcall_end 之前 arguments 是 undefined",
+      correct: false,
+    },
+  ]}
+/>

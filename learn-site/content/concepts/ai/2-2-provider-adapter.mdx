@@ -1,0 +1,98 @@
+---
+title: Provider 适配
+badge: §2.2 · packages/ai
+subtitle: stream() vs streamSimple() — 看一个真实 provider 怎么把 SSE 翻译成统一事件
+accentFrom: "#818cf8"
+accentTo: "#22d3ee"
+replay: "02-anthropic-stream-detail"
+---
+
+[§2.1](/concepts/ai/2-1-event-stream) 讲了统一事件流的协议。但谁来 emit 这些事件？是每个 provider 自己。pi-ai 内置 ~24 个 provider（OpenAI / Anthropic / Google / Bedrock / xAI / Groq / Copilot / OpenRouter / DeepSeek / Cerebras / Ollama / z.ai / …），它们最终都收敛到 10 个 `KnownApi` 实现里 — 这一层"Provider × API 矩阵"是 pi-ai 能 cover 这么多家的核心。
+
+## Provider ≠ API
+
+一个常见的混淆：xAI 是一个 provider，但它复用的是 `openai-completions` API。pi-ai 的设计是把这两件事拆开：
+
+- **Provider** 是品牌（auth 方式、env var 名字、cost 表）
+- **API** 是 wire format（请求/响应的 JSON 形状 + SSE 协议）
+
+`Model<TApi>` 上的 `api` 字段决定调用哪个 `StreamFunction`。OpenAI-兼容的 ~20 家 vendor 全部跑同一份 `streamOpenAICompletions` 代码，差异通过 `compat` flags（如 `supportsStrictMode`、`thinkingFormat`、`maxTokensField`）从 `baseUrl` 自动检测，model 上的 `compat` overrides 可以盖掉默认。
+
+<SourceLink file="packages/ai/src/types.ts" lines="5-43" caption="KnownApi + KnownProvider — 每个 provider 必须落到的闭集" />
+
+<SourceLink file="packages/ai/src/types.ts" lines="316-339" caption="Model<TApi> — 条件类型 compat 跟着 API 走" />
+
+## 懒注册：用什么 import 什么
+
+如果 `import '@mariozechner/pi-ai'` 直接同步加载 Anthropic SDK + OpenAI SDK + Google SDK + AWS SDK，bundle size 就炸了。pi-ai 用 `createLazyStream` 把每个 provider 包成一个 thunk — 第一次实际调用 `stream()` 时才动态 import 对应的 provider 文件。
+
+<SourceLink file="packages/ai/src/providers/register-builtins.ts" lines="168-210" caption="createLazyStream / createLazySimpleStream — lazy import wrappers" />
+
+<SourceLink file="packages/ai/src/providers/register-builtins.ts" lines="366-426" caption="registerBuiltInApiProviders() — 把每个 KnownApi 接到对应的 lazy stream/streamSimple" />
+
+## 一个 provider 文件的五件事
+
+每个 `providers/*.ts` 干完全相同的五件事：
+
+1. **建 SDK client** — 不同 provider 不同 auth：API key（OpenAI / Groq）、OAuth bearer（Anthropic Pro / GitHub Copilot）、AWS SigV4（Bedrock）、ADC（Vertex）
+2. **`convertMessages`** — 把统一的 `Context.messages` 翻译成 provider 的 wire 格式
+3. **`convertTools`** — 把统一的 `Tool[]` 翻译成 provider 的 tool 声明（详见 [§2.3](/concepts/ai/2-3-tool-call-norm)）
+4. **迭代 SDK 流** — 把 provider 的 native event 翻译成统一的 12 个事件 push 进 `AssistantMessageEventStream`
+5. **算 usage + cost** — 收尾时用 `calculateCost(model, usage)` 填 `AssistantMessage.usage`
+
+`anthropic.ts` 是最干净的参考实现，建议第一次读完整流程时盯它：
+
+<SourceLink file="packages/ai/src/providers/anthropic.ts" lines="199-441" caption="streamAnthropic — 标准 provider 实现：build params → 迭代 SDK 流 → emit 协议事件" />
+
+<SourceLink file="packages/ai/src/providers/openai-completions.ts" lines="60-304" caption="streamOpenAICompletions — 同样的形状，不同的 SDK，背后 20+ provider 共用" />
+
+<EventReplay />
+
+## stream() vs streamSimple()
+
+每个 provider 暴露两个入口：
+
+- **`stream()`** — 接受原生的 provider-specific options（Anthropic 的 `thinking.budget_tokens`、OpenAI 的 `reasoning_effort` 等）。最大灵活性，但 caller 必须知道目标 provider。
+- **`streamSimple()`** — 只接受 `reasoning: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'` 这一个统一旋钮，内部 map 成 provider 自己的设置（Anthropic 是 budget tokens 或 adaptive effort；OpenAI 是 `reasoning_effort` 字段；OpenRouter 用 `reasoning: { effort }` 嵌套；z.ai 走顶层 `enable_thinking: bool`）。
+
+写 agent / 写多 provider failover 时基本只用 `streamSimple` — 它的契约是"换一家 provider 不需要改业务代码"。
+
+<SourceLink file="packages/ai/src/env-api-keys.ts" lines="63-133" caption="getEnvApiKey — per-provider env-var 查找；OAuth/ADC/Bedrock 各有特殊处理" />
+
+## 路由图
+
+<Mermaid chart={`flowchart TD
+  A["stream(model, context, options)"] --> B{model.api}
+  B -->|anthropic-messages| C[streamAnthropic lazy]
+  B -->|openai-completions| D[streamOpenAICompletions lazy]
+  B -->|openai-responses| E[streamOpenAIResponses lazy]
+  B -->|google-generative-ai| F[streamGoogle lazy]
+  B -->|bedrock-converse-stream| G[streamBedrock lazy]
+  C --> H[import providers/anthropic.js]
+  D --> I[import providers/openai-completions.js]
+  H --> J[Anthropic SDK]
+  I --> K[OpenAI SDK]
+  J --> L[AssistantMessageEventStream]
+  K --> L
+  F --> L
+  G --> L
+  L --> M[caller iterates events]`} />
+
+<Quiz
+  question="你构造一个 Model<'openai-completions'>，baseUrl 指向自托管的 vLLM。reasoning 工作正常但工具调用报错 'unknown field: strict'。怎么修？"
+  options={[
+    {
+      label: "把 model.api 切到 'anthropic-messages'",
+      correct: false,
+    },
+    {
+      label: "在 model 上设置 compat.supportsStrictMode: false，convertTools 就不会再 emit strict 字段",
+      correct: true,
+      explanation: "openai-completions.ts 的 convertTools（lines 717-731）只在 compat.supportsStrictMode !== false 时才 emit strict；getCompat（lines 860-881）把你的 override 合到 URL 自动检测的默认上。这是 per-model compat 逃生口的教科书用法。",
+    },
+    {
+      label: "设置 OPENAI_API_KEY=dummy 然后改用 streamSimple",
+      correct: false,
+    },
+  ]}
+/>

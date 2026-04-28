@@ -1,0 +1,103 @@
+---
+title: 统一事件流
+badge: §2.1 · packages/ai
+subtitle: AssistantMessageEventStream — 把不同 LLM provider 的协议拍平到同一组事件
+accentFrom: "#818cf8"
+accentTo: "#22d3ee"
+replay: "02-anthropic-stream-detail"
+---
+
+OpenAI 流式吐 `data: ...` SSE，Anthropic 走 `message_start / content_block_delta / message_delta`，Google 用 gRPC，Bedrock 走 AWS event stream。如果每个调用方都要去理解这五六种协议，pi-ai 就没法做出统一的 agent loop。`AssistantMessageEventStream` 是这一层抽象的落脚点：所有 provider 最终都要把自己的协议翻译成同一组 12 个事件，调用方只面对一种异步迭代器。
+
+## 一个迭代器，两个出口
+
+`stream(model, context, options)` 返回一个 `AssistantMessageEventStream`。它既是 `AsyncIterable<AssistantMessageEvent>`（你可以 `for await` 它），也带一个 `result()` 方法返回最终的 `AssistantMessage`。这两个出口共享同一个底层队列：内部是一个极小的 queue + waiting-list 状态机，事件 push 进来要么塞队列要么直接喂给正在 await 的消费者。
+
+<SourceLink file="packages/ai/src/utils/event-stream.ts" lines="4-82" caption="EventStream queue + AssistantMessageEventStream — done/error 怎么落到 result()" />
+
+`result()` 的 promise 在 `done` 或 `error` 事件到达时 resolve。注意 `error` 事件并不会 reject — 它把错误包装成一个 `stopReason: "error"` 的 `AssistantMessage` 然后正常 resolve。这是 pi-ai 一个刻意的设计选择，下面会讲为什么。
+
+## 12 个事件，5 个生命周期阶段
+
+事件协议是一个 12-variant 的 discriminated union，分成 5 个生命周期阶段：
+
+1. **start** — 一次，带一个空的 `partial: AssistantMessage`
+2. **text** — `text_start | text_delta | text_end`，模型可见输出
+3. **thinking** — `thinking_start | thinking_delta | thinking_end`，reasoning 块
+4. **toolcall** — `toolcall_start | toolcall_delta | toolcall_end`，每个 delta 都把 `partial.content[contentIndex].arguments` 更新成"当前能解析出来的最大 JSON 片段"（详见 [§2.3](/concepts/ai/2-3-tool-call-norm)）
+5. **terminal** — 恰好一个：`done`（带 `reason: "stop" | "length" | "toolUse"` 和最终 message）或 `error`（带 `reason: "aborted" | "error"` 和带 `errorMessage` 的部分 message）
+
+每个非 terminal 事件都带一个 `partial: AssistantMessage`，这个对象在整个流的生命周期里是同一个引用，被 in-place 修改。这意味着即使你只关心最终结果，也能在 mid-stream 拿到当前已生成的内容。
+
+<SourceLink file="packages/ai/src/types.ts" lines="229-249" caption="AssistantMessageEvent 联合类型 + 'start, then partial updates, then done|error' 协议契约" />
+
+<SourceLink file="packages/ai/src/types.ts" lines="190-201" caption="AssistantMessage — 每个事件的 partial 字段指向的形状" />
+
+<EventReplay />
+
+## 错误必须落在流里
+
+这是整个 streaming 设计里最重要的一条契约 — 写在 `StreamFunction` 类型注释里：
+
+> Once invoked, request/model/runtime failures should be encoded in the returned stream, not thrown.
+
+也就是说，`stream()` 调用本身永远不会因为网络断了、模型 reject 了、token 超了而抛异常。所有失败都被打包成一个 `error` 事件，附带一个 `stopReason: "error"` 的 `AssistantMessage`（含已生成的 partial content + `errorMessage`）。
+
+<SourceLink file="packages/ai/src/types.ts" lines="119-129" caption="StreamFunction 契约：runtime 失败必须编码进流，不能抛出" />
+
+为什么这么设计？因为 `complete()` 就是 `stream().result()`：
+
+<SourceLink file="packages/ai/src/stream.ts" lines="25-59" caption="stream() / complete() / streamSimple() — 公开入口" />
+
+如果 startup 错误能抛出，调用方就得在 `await complete(...)` 外面包 try/catch，agent loop 也得到处补 try/catch。把所有错误塞进流里之后，调用方拿到的永远是一个 `AssistantMessage`，可以直接 append 进 context，下一轮接着调 — 这是 abort 后续传、context overflow 自恢复、provider failover 这些场景的基础。
+
+## 数据流
+
+<Mermaid chart={`sequenceDiagram
+  participant U as Caller
+  participant S as stream()
+  participant P as Provider
+  participant ES as AssistantMessageEventStream
+
+  U->>S: stream(model, context, options)
+  S->>P: streamAnthropic(model, context, options)
+  P->>ES: push start (empty AssistantMessage)
+  ES-->>U: event start
+  loop content blocks
+    P->>ES: push text_start / thinking_start / toolcall_start
+    ES-->>U: event *_start
+    P->>ES: push *_delta (partial.content updated in place)
+    ES-->>U: event *_delta
+    P->>ES: push *_end
+    ES-->>U: event *_end
+  end
+  alt success
+    P->>ES: push done with final message
+    ES-->>U: event done
+  else error or abort
+    P->>ES: push error with partial AssistantMessage + errorMessage
+    ES-->>U: event error
+  end
+  U->>ES: await stream.result()
+  ES-->>U: final AssistantMessage`} />
+
+下一章 [§2.2](/concepts/ai/2-2-provider-adapter) 看一个真实 provider 怎么把自己的 SSE 协议翻译进这 12 个事件。
+
+<Quiz
+  question="一个调用方在迭代 AssistantMessageEventStream 时网络中断了，他会观察到什么？"
+  options={[
+    {
+      label: "for-await 循环抛出，result() reject",
+      correct: false,
+    },
+    {
+      label: "流 emit 一个 error 事件，error.error 是一个 stopReason 'error' 的 AssistantMessage（含 partial content），随后 result() resolve 到这个 message",
+      correct: true,
+      explanation: "StreamFunction 契约（types.ts:119-129）规定 runtime 失败必须编码进流，AssistantMessageEventStream 把 error.error 提取为 final result（utils/event-stream.ts:71-82）。这正是 abort 后能 append 进 context 续聊的原因。",
+    },
+    {
+      label: "流 emit done 且 stopReason 'error'，没有 error 事件",
+      correct: false,
+    },
+  ]}
+/>

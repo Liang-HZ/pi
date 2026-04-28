@@ -4,6 +4,10 @@ import ChapterHero from "@/components/hero/ChapterHero";
 import EventReplay from "@/components/replay/EventReplay";
 import { loadReplay } from "@/components/replay/replay-loader";
 import { loadMDX } from "@/lib/mdx";
+import SourceLink from "@/components/source-link/SourceLink";
+import Mermaid from "@/components/content/Mermaid";
+import Quiz from "@/components/content/Quiz";
+import ConceptCard from "@/components/visual/ConceptCard";
 
 interface FM {
   title: string;
@@ -21,6 +25,10 @@ export default async function OverviewPage() {
 
   const components = {
     EventReplay: () => <EventReplay data={previewData} />,
+    SourceLink,
+    Mermaid,
+    Quiz,
+    ConceptCard,
   };
 
   const { content, frontmatter } = await loadMDX<FM>("concepts/overview.mdx", components);

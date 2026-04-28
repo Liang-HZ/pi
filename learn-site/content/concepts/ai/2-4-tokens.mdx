@@ -1,0 +1,99 @@
+---
+title: Token / 上下文窗口
+badge: §2.4 · packages/ai
+subtitle: Model 接口、token 计算、context overflow 处理
+accentFrom: "#818cf8"
+accentTo: "#22d3ee"
+replay: "02-anthropic-stream-detail"
+---
+
+Token 不只是计费单位，它还是 agent loop 的硬约束 — 上下文一旦超窗口，所有 provider 的反应都不一样：Anthropic 抛 "prompt is too long"，OpenAI 报 "exceeds the context window"，z.ai 干脆静默接受然后正常返回结果。pi-ai 在这一层做了三件事：每条响应都附带规范化的 `Usage`（含 cost），上下文超限有统一的检测函数 `isContextOverflow`，cache 用量按 retention 策略各自处理。
+
+## Model 上的两个数字
+
+`Model<TApi>` 上有两个 token 容量字段：
+
+- **`contextWindow`** — 总 input + output 预算，provider 强制
+- **`maxTokens`** — 单次响应的输出上限，per-call 软约束
+
+Anthropic 的 `buildParams` 在 caller 没传 `max_tokens` 时默认填 `(model.maxTokens / 3) | 0` — 给 caller 留点缓冲，不至于一调就把 output 顶满。
+
+<SourceLink file="packages/ai/src/types.ts" lines="316-339" caption="Model.contextWindow + Model.maxTokens" />
+
+## Usage 规范化
+
+每个 provider 报告的 token usage 字段不一样：OpenAI 用 `prompt_tokens / completion_tokens`，Anthropic 用 `input_tokens / output_tokens / cache_creation_input_tokens / cache_read_input_tokens`，OpenRouter 把 cache read 和 cache write 都塞在 `cached_tokens` 里 — 所有 provider 落到 pi-ai 的 `AssistantMessage.usage` 时都收敛到同一个形状：
+
+<SourceLink file="packages/ai/src/types.ts" lines="167-180" caption="Usage interface: input/output/cacheRead/cacheWrite/totalTokens + per-category cost" />
+
+Anthropic provider 在两个地方采集 usage：`message_start` 时先 seed（这样 mid-stream abort 也能拿到部分 input token 数），`message_delta` 时 null-safe 更新（代理偶尔会丢字段）。`totalTokens` pi-ai 自己算 — Anthropic API 不返回 total。
+
+<SourceLink file="packages/ai/src/providers/anthropic.ts" lines="265-277" caption="Anthropic 在 message_start 时 seed usage，partial usage 在 early abort 也能保留" />
+
+<SourceLink file="packages/ai/src/providers/anthropic.ts" lines="396-418" caption="message_delta: null-safe 更新 + 重算 totalTokens" />
+
+OpenAI 这边 `parseChunkUsage` 处理一个 OpenRouter 特有的坑：reportedCachedTokens 同时包含 cache read 和 cache write，需要减掉 cacheWrite 才是真正的 cacheRead。
+
+<SourceLink file="packages/ai/src/providers/openai-completions.ts" lines="733-769" caption="parseChunkUsage 规范化 — 修 OpenRouter 把 cache read/write 双计的 bug" />
+
+## Cost 直接算在响应上
+
+Cost 不是事后查表，是直接落在 `AssistantMessage.usage.cost` 里。`calculateCost` 一行公式：每个 category 的 `model.cost.X / 1_000_000 * usage.X`，加起来就是 `cost.total`。这意味着任何上层组件（chat history、telemetry、budget guardrail）都可以直接读，不用再算。
+
+<SourceLink file="packages/ai/src/models.ts" lines="39-46" caption="calculateCost: per-category $/million × tokens，汇总到 usage.cost.total" />
+
+<EventReplay />
+
+## Overflow 检测的两条路径
+
+`isContextOverflow(message, contextWindow?)` 用 OR 把两条路径合到一起：
+
+**路径 1 — 错误信息正则匹配**：~19 个 regex 覆盖各家 provider 的超限文案：Anthropic "prompt is too long"、OpenAI "exceeds the context window"、Google "input token count … exceeds the maximum"、Cerebras 干脆只报 "400 (no body)"、Ollama "exceeded max context length" 等等。还有一个 `NON_OVERFLOW_PATTERNS` 白名单排除 throttling/rate-limit（比如 Bedrock 的 "ThrottlingException: Too many tokens" 看起来很像但其实是限流）。
+
+**路径 2 — 静默 overflow（z.ai 的坑）**：z.ai 接受超窗口的请求，照常返回 `stopReason: "stop"`，但实际 input 已经溢出。pi-ai 的检测：当 caller 传了 `contextWindow` 时，检查 `usage.input + usage.cacheRead > contextWindow`。如果 caller 不传 `contextWindow`，这条路径就不跑 — 这就是为什么这个参数是 optional 但强烈建议传。
+
+<SourceLink file="packages/ai/src/utils/overflow.ts" lines="28-49" caption="OVERFLOW_PATTERNS — ~19 个 provider 特定超限文案 regex" />
+
+<SourceLink file="packages/ai/src/utils/overflow.ts" lines="112-131" caption="isContextOverflow — 错误文案匹配 OR 静默溢出（usage.input + cacheRead > contextWindow）" />
+
+## Cache retention
+
+`cacheRetention: 'none' | 'short' | 'long'` 是 `StreamOptions` 上的旋钮。Anthropic 的 mapping：`'long'` → 1 小时 ephemeral TTL，但**只在 `baseUrl` 是 `api.anthropic.com` 时生效**（第三方代理不一定支持 1h cache）。还有一个 legacy 的 `PI_CACHE_RETENTION=long` 环境变量做兜底。
+
+<SourceLink file="packages/ai/src/providers/anthropic.ts" lines="39-62" caption="Cache retention 解析：'long' → ttl '1h' 仅 api.anthropic.com；PI_CACHE_RETENTION env fallback" />
+
+## 数据流
+
+<Mermaid chart={`flowchart TD
+  A[Provider stream chunk with usage payload] --> B{provider parser}
+  B -->|anthropic message_start| C["seed usage.input/output/cacheRead/cacheWrite"]
+  B -->|anthropic message_delta| D["null-safe update of usage fields"]
+  B -->|openai-completions| E["parseChunkUsage: subtract cacheWrite from reportedCachedTokens"]
+  C --> F["totalTokens = input + output + cacheRead + cacheWrite"]
+  D --> F
+  E --> F
+  F --> G["calculateCost: cost.X = model.cost.X / 1e6 * usage.X"]
+  G --> H[AssistantMessage.usage attached to final message]
+  H --> I{caller checks}
+  I -->|stopReason error + matches pattern| J[isContextOverflow returns true]
+  I -->|stopReason stop but input + cacheRead exceeds contextWindow| K[silent overflow detected via z.ai branch]
+  I -->|else| L[normal completion]`} />
+
+<Quiz
+  question="一个 z.ai-hosted model 返回 stopReason: 'stop' 和正常 content，但 usage.input 是 250000，contextWindow 是 200000。isContextOverflow(message, 200000) 返回什么？"
+  options={[
+    {
+      label: "false — overflow 只能从错误文案检测，这个请求成功了",
+      correct: false,
+    },
+    {
+      label: "true — 静默溢出分支（utils/overflow.ts:122-128）检查 stopReason === 'stop' AND usage.input + usage.cacheRead > contextWindow，正是 z.ai 接受超限请求的行为",
+      correct: true,
+      explanation: "这就是 isContextOverflow 第二个参数 contextWindow 是 optional 但要传的原因 — 不传只跑 regex 分支，z.ai 静默溢出就漏过去了。函数把两条分支用 OR 合起来。",
+    },
+    {
+      label: "true — regex 'exceeds the context window' 匹配上了，因为 runtime 知道 input 是 250000",
+      correct: false,
+    },
+  ]}
+/>

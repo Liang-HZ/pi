@@ -4,32 +4,116 @@ badge: §1 · 总览
 subtitle: 四个 package 怎么咬合，一次 agent turn 走过哪些代码
 accentFrom: "#a5b4fc"
 accentTo: "#22d3ee"
+replay: "01-anthropic-text-stream"
 ---
+
+## 为什么值得读 pi-mono
+
+如果你想学 "agent 到底是怎么跑的"，市面上几个选择都不太理想：LangChain 把抽象堆得太厚，Vercel AI SDK 只覆盖 LLM 调用那一段，OpenAI Agents SDK 是托管黑盒，Claude Code 不开源。
+
+pi-mono 是 Mario Zechner 写的一个 monorepo，刚好坐在中间这个空隙——它包含了一个真实在用的 coding agent (`pi`)，从 LLM 协议适配到 tool loop 到终端 UI 全是源码可读的 TypeScript，总共 ~25k 行。更关键的是它把这堆代码分成了四个职责清晰的 package：每一层只解决一类问题，层与层之间的接口很小。换句话说，它是一个**适合拆开学的样本**——你能逐层看清"一次 agent turn 真正做了什么"。
+
+这一章先把四个 package 的关系画清楚，再带你跟着一次真实请求从最外层走到最内层。
 
 ## 四包关系一图
 
-pi-mono 的 agent 主线由 4 个包构成，每一层只做一件事：
+<Mermaid chart={`flowchart TB
+  subgraph L4["packages/tui — 终端渲染层"]
+    TUI["TUI.doRender()<br/>差分渲染 / 组件树 / 键位"]
+  end
+  subgraph L3["packages/coding-agent — 参考实现 (pi)"]
+    CA["main() 启动链路<br/>tools / hooks / skills / sessions / extensions"]
+  end
+  subgraph L2["packages/agent — Agent 运行时"]
+    AG["runLoop()<br/>tool loop / 状态机 / steering"]
+  end
+  subgraph L1["packages/ai — Provider 抽象"]
+    AI["stream()<br/>统一事件流 / 12 种 event"]
+  end
 
-- **`packages/ai`** —— 把不同 LLM provider 的协议（Anthropic SSE、OpenAI ChatCompletion、Gemini streamGenerateContent…）统一成同一个事件流
-- **`packages/agent`** —— 在事件流上跑 tool loop：发现 `tool_call` → 执行 → 把结果作为新消息回送
-- **`packages/coding-agent`** —— pi-mono 的"参考实现"。它在 `agent` 之上注册了一组面向编码的 tool，加了 hook / skill / memory / sub-agent 等扩展系统
-- **`packages/tui`** —— 终端渲染层。差分渲染、组件树、键位绑定，让 coding-agent 长得像一个真正的终端 app
+  CA -->|"调用 Agent.prompt()"| AG
+  AG -->|"调用 stream(model, ctx)"| AI
+  CA -->|"挂载 UI 组件"| TUI
+  TUI -.->|"键盘输入"| CA
 
-## 一次完整 turn
+  AI -.->|"AssistantMessageEvent"| AG
+  AG -.->|"AgentEvent"| CA
+`} />
 
-下面这段事件流来自一次真实的 "请帮我读 README" 请求。注意 LLM 是怎么先 `thinking` 再 `tool_call`，然后等 `tool_result` 回来再继续 `text` 输出的：
+每一层只暴露一个小接口给上一层：
+
+- **`packages/ai`** 把 ~24 个 LLM provider（Anthropic SSE、OpenAI ChatCompletion、Gemini streamGenerateContent、Bedrock Converse…）拍平成同一个 `AssistantMessageEventStream`——12 种事件、一个 `result()` promise
+- **`packages/agent`** 在事件流之上跑 tool loop：发现 `tool_call` → 执行 → 把结果作为新消息回送，并把整个过程包成可订阅的 `AgentEvent` 流
+- **`packages/coding-agent`** 是 pi-mono 的"参考实现"。它在 `agent` 之上注册了一组面向编码的 tool，加了 hook / skill / memory / sub-agent / session 等扩展系统，用 CLI 跑起来
+- **`packages/tui`** 是终端渲染层。差分渲染、组件树、键位绑定，让 coding-agent 长得像一个真正的终端 app
+
+## 一次 turn 走过哪些代码
+
+下面这段事件流来自一次 "请帮我读 README" 请求。先看一下，再回到下面四个步骤里逐层定位代码。
 
 <EventReplay />
 
+观察到的关键点：LLM 先 `thinking` 推理一下，然后吐 `text`，再发 `tool_call`，等 `tool_result` 回来再继续 `text` 输出，最后 `stop`。这背后四个 package 是这么咬合的：
+
+### Step 1 — `packages/ai` 把 provider SSE 翻译成事件流
+
+用户在终端按下 Enter 后，`coding-agent` 最终会调到 `pi-ai` 的 `stream(model, context, options)`。这个函数按 `model.api` 字段路由到 `streamAnthropic` / `streamOpenAICompletions` / `streamGoogle` 之一，然后把 provider 自己的 SSE/gRPC 协议翻译成一个 12-variant 的 discriminated union。每个事件都带一个 `partial: AssistantMessage` 引用，consumer 在 mid-stream 也能拿到当前已生成的内容。详见 [§2.1](/concepts/ai/2-1-event-stream)。
+
+<SourceLink file="packages/ai/src/types.ts" lines="229-249" caption="AssistantMessageEvent 联合类型——12 种事件，5 个生命周期阶段，所有 provider 都映射到这一组" />
+
+### Step 2 — `packages/agent` 在事件流上跑 tool loop
+
+`agent` 包的核心是 `runLoop`：双层 while。**外层**处理 follow-up（agent 本来要停，但队列里还有消息就再起一轮）；**内层**是 turn 循环——先把 pending steering 注入成 user message，再 `streamAssistantResponse` 拉一条 assistant 消息。如果 `stopReason` 是 error/aborted 就立刻退出；否则筛出 `toolCall` content，没有就退内层、有就并发执行（preflight 串行、execute 并行、结果按源顺序回收，详见 [§3.2](/concepts/agent/3-2-loop)）。整个过程通过 `emit` 把 `agent_start / turn_start / message_* / tool_execution_* / turn_end / agent_end` 这些 `AgentEvent` 推给上层。
+
+<SourceLink file="packages/agent/src/agent-loop.ts" lines="155-232" caption="runLoop：外层 follow-up + 内层 turn 循环，steering 注入，error 短路退出" />
+
+### Step 3 — `packages/coding-agent` 把 tools / sessions / extensions 挂上去
+
+`pi` 这个 CLI 的 `main()` 是一条流水线：`parseArgs` → `resolveAppMode` → `runMigrations` → `SettingsManager.create` → `createSessionManager` → `createAgentSessionRuntime`（加载 extensions / skills / themes / built-in tools）→ `buildSessionOptions`（model + thinking + tools）→ 按 mode 分发到 `InteractiveMode.run` / `runPrintMode` / `runRpcMode`。当 LLM 发 `tool_call` 时，`agent-session` 会找到对应的 `ToolDefinition`（`read` / `bash` / `edit` / `write` / `grep` / `find` / `ls`）并执行；`extension` 在 `tool_call` / `tool_result` 事件上可以拦截、改参、追加 metadata。详见 [§4.1–§4.4](/concepts/coding-agent/4-1-builtin-tools)。
+
+<SourceLink file="packages/coding-agent/src/main.ts" lines="421-460" caption="main() 启动链路的入口——从这里能 trace 到所有其他模块" />
+
+### Step 4 — `packages/tui` 把每一个事件渲染成屏幕上的字符
+
+每来一个 `AgentEvent`，UI 状态变了，TUI 就 `requestRender()`。`doRender` 把整棵组件树渲染成 `newLines: string[]`，跟 `previousLines` 做 diff，挑三个策略之一：第一次渲染 / 全屏重画（宽度变了）/ 差分更新（移动光标到 `firstChanged`，逐行 `\x1b[2K<line>`）。所有输出包在 `\x1b[?2026h … ?2026l`（synchronized output）里——所以你看到 token 一个一个流出来时屏幕不闪。详见 [§5.1](/concepts/tui/5-1-diff-render)。
+
+<SourceLink file="packages/tui/src/tui.ts" lines="885-940" caption="doRender 的策略选择 + fullRender 内部 helper（synchronized output 包裹）" />
+
 ## 这个站点的学习地图
 
-- **§2-§5** 是知识章节：每章端到端讲清一个 package
-- **实操 1 (mini-pi)** 让你用 ~300 行手搓一个最小版
-- **实操 2 (extend-pi)** 让你给真 pi 加 tool / hook / skill / provider / sub-agent / memory
-- **实操 3 (lego)** 让你把 pi 的模块当积木，和 Vercel AI SDK / Google ADK 拼
+四个章节对应四个 package，每章端到端讲清一层：
 
-读完站点你应该能：
+<ConceptCard title="§2 packages/ai" description="统一事件流、provider 适配、tool 调用规范化、token / context window" href="/concepts/ai/2-1-event-stream" />
 
-1. 看着 pi-mono 的源码不再迷路
-2. 给真 pi 加你想要的能力
-3. 知道什么时候用 pi、什么时候该用别的 SDK
+<ConceptCard title="§3 packages/agent" description="Tool 协议、执行循环、状态管理、HTTP proxy" href="/concepts/agent/3-1-tool-protocol" />
+
+<ConceptCard title="§4 packages/coding-agent" description="内置工具集、session 管理、扩展点全图、CLI 启动链路" href="/concepts/coding-agent/4-1-builtin-tools" />
+
+<ConceptCard title="§5 packages/tui" description="差分渲染、组件模型、键位绑定" href="/concepts/tui/5-1-diff-render" />
+
+理论章之后的三个实操：
+
+- **实操 1 (mini-pi)** 用 ~300 行手搓一个最小版
+- **实操 2 (extend-pi)** 给真 pi 加 tool / hook / skill / provider / sub-agent / memory
+- **实操 3 (lego)** 把 pi 的模块当积木，和 Vercel AI SDK / Google ADK 拼
+
+读完站点你应该能：(1) 看着 pi-mono 源码不再迷路；(2) 给真 pi 加你想要的能力；(3) 知道什么时候用 pi、什么时候该用别的 SDK。
+
+<Quiz
+  question="LLM 在一次 turn 里同时发出 read_file(a) 和 read_file(b) 两个 tool call，b 比 a 先返回。UI 收到 tool_execution_end 的顺序是什么？这个顺序由哪一层决定？"
+  options={[
+    {
+      label: "b 先 a 后；由 packages/ai 的 event stream 决定",
+      correct: false,
+    },
+    {
+      label: "a 先 b 后；由 packages/agent 的 executeToolCallsParallel 决定（并发执行，但按 assistant 源顺序串行 await）",
+      correct: true,
+      explanation: "tool 是并发执行的，但 runLoop 在收尾时按 toolCalls 数组顺序逐个 await——即便 b 先 settle，循环也会卡在 a 的 promise 上直到它返回，再发 tool_execution_end(a) → tool_execution_end(b)。这样事件流和 LLM 看到的 toolResult 顺序与 assistant 源顺序一致。详见 §3.2。",
+    },
+    {
+      label: "b 先 a 后；由 packages/tui 的 diff render 决定显示顺序",
+      correct: false,
+    },
+  ]}
+/>
