@@ -1,0 +1,94 @@
+---
+title: "Step 1 · 第一次 streamSimple"
+badge: "实操 1 · Step 1"
+subtitle: "把模型流式吐出来的 token 写进 stdout，再读一次 usage——足够了"
+accentFrom: "#818cf8"
+accentTo: "#a855f7"
+replay: "01-anthropic-text-stream"
+next: "/exercises/mini-pi/step-2"
+nextLabel: "Step 2"
+---
+
+## 目标
+
+走通 `streamSimple` 的最小路径：构造一个 `Model<"openai-completions">`、把一个用户 prompt 塞进 `messages`、`for await` 流上 `text_delta` 事件、最后调一次 `stream.result()` 拿最终 `AssistantMessage`。整段不到 50 行代码，没有工具、没有循环、没有状态——但已经覆盖了 pi-ai 的事件流契约：12 个事件、唯一的 `done` 或 `error` 收尾、`usage` 字段被 provider 统一规范化过。后续每一步都建在它之上。
+
+## 跑起来
+
+<TerminalPlayback
+  command='OPENAI_API_KEY=sk-... npm start "Tell me a joke"'
+  output={`Why did the developer go broke? Because they used too many cache misses.
+[usage] in=27 out=15 total=42`}
+  exitCode={0}
+/>
+
+第一行是模型流式吐出来的文字，最后一行是从 `stream.result().usage` 读出来的 token 计数。
+
+## 关键代码
+
+<Diff
+  filename="index.ts"
+  lang="ts"
+  after={`const stream = streamSimple(
+  model,
+  {
+    systemPrompt: "You are a terse assistant. Reply in one short line.",
+    messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+  },
+  { apiKey: env.apiKey },
+);
+
+for await (const event of stream) {
+  if (event.type === "text_delta") process.stdout.write(event.delta);
+  if (event.type === "error") {
+    process.stderr.write(\`\\n[error] \${event.error.errorMessage ?? "unknown"}\\n\`);
+  }
+}
+
+const final = await stream.result();
+console.log(\`[usage] in=\${final.usage.input} out=\${final.usage.output} total=\${final.usage.totalTokens}\`);`}
+/>
+
+两个细节值得记下来：
+
+1. **`for await` 看到 `error` 时不会抛出。** pi-ai 把所有运行时错误打包成 `error` 事件，`stream.result()` 仍然 resolve（不 reject），最终 `AssistantMessage` 上挂着 `stopReason: "error"` 和 `errorMessage`。这条契约是后面 agent loop 能够继续推进、不必到处 try/catch 的基础。
+2. **手写 `Model<"openai-completions">` 而不是 `getModel("openai", "gpt-4o-mini")`。** 这样 `baseUrl` 由我们说了算，第 4 步直接换 DeepSeek / Ollama 就只是改环境变量，代码一行不动。
+
+## 对照 pi-mono
+
+<SourceLink
+  file="packages/ai/src/stream.ts"
+  lines="25-59"
+  caption="stream() / complete() / streamSimple()——所有 provider 的统一入口，我们调的是同一个函数"
+/>
+
+<SourceLink
+  file="packages/ai/src/types.ts"
+  lines="229-249"
+  caption="AssistantMessageEvent 联合类型——12 种事件，恰好以 done 或 error 结尾"
+/>
+
+我们的 `index.ts` 直接消费这个事件协议；pi-mono 自己的 `agentLoop` 在它之上又包了一层有状态外壳（`packages/agent/src/agent.ts`），但底层是同一根流。
+
+## 小测验
+
+<Quiz
+  question="网络中途挂了，stream 已经收到一半 text_delta。`for await` 循环和 `stream.result()` 分别会发生什么？"
+  options={[{
+    label: "for await 抛异常，result() 也 reject",
+    correct: false,
+    explanation: "pi-ai 的 StreamFunction 契约明确写了：runtime 错误必须编码进流，不能抛出。所以 for await 不抛。"
+  }, {
+    label: "stream 发出一个 error 事件，result() 正常 resolve 成一条 stopReason='error' 的 AssistantMessage",
+    correct: true,
+    explanation: "见 packages/ai/src/types.ts:119-129。这正是为什么 agent loop 可以把失败的 message append 进 context、下一轮接着调——错误是数据，不是异常。"
+  }, {
+    label: "stream 发 done，把已生成内容当成功结果返回",
+    correct: false,
+    explanation: "done 只在 stopReason 为 stop / length / toolUse 时发；error / aborted 走 error 事件。"
+  }]}
+/>
+
+## 下一步
+
+下一步加一个 `read_file` 工具，让模型从单纯吐字升级到能"调函数"。我们会手动处理一次 tool_call → 执行 → 把结果塞回 messages → 再 stream 一次的全过程，把 agent loop 拆成最小的两轮。
