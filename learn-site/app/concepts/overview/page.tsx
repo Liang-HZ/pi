@@ -11,6 +11,7 @@ interface FM {
   subtitle?: string;
   accentFrom?: string;
   accentTo?: string;
+  [key: string]: unknown;
 }
 
 export default async function OverviewPage() {
