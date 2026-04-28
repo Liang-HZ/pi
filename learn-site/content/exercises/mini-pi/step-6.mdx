@@ -1,0 +1,136 @@
+---
+title: "Step 6 · 任务管理：先列计划再执行"
+badge: "实操 1 · Step 6"
+subtitle: "三个 task_* 工具 + 一段 system prompt——agent 在长任务里就有了方向感"
+accentFrom: "#818cf8"
+accentTo: "#a855f7"
+replay: "04-edit-file-session"
+prev: "/exercises/mini-pi/step-5"
+prevLabel: "Step 5"
+next: "/exercises/mini-pi/step-7"
+nextLabel: "Step 7"
+---
+
+## 目标
+
+给 agent 加一份"工作记忆"：内存里维护一个任务列表，三个工具暴露给模型自己更新——`task_add(title)`、`task_list()`、`task_complete(id)`。系统提示词改写成"非平凡请求先 task_add 拆 2-5 步，task_list 确认计划，再一项一项执行；每完成一项 task_complete"。这是 plan-then-execute 模式的最小可读版本。
+
+为什么需要？读完 bash 工具的输出后，早期对话很快被推出注意力窗口；模型没有"我刚才打算干嘛"的记忆。任务列表既是结构化记忆，又是模型自己写自己读的——pi-coding-agent 用 session JSONL + AGENTS.md 解决同一个问题，机器更复杂，原理一样。
+
+## 跑起来
+
+<TerminalPlayback
+  command={`OPENAI_API_KEY=sk-... npm start "Help me write a python script that lists all .py files and their line counts. Break this into tasks first, then execute."`}
+  output={`[step 1]
+  → task_add({"title":"List all .py files in the project"})
+  ← task_add ok "added task 1: List all .py files..."
+  → task_add({"title":"Count lines in each .py file"})
+  ← task_add ok "added task 2: Count lines in each .py file"
+  → task_add({"title":"Draft a Python script combining both"})
+
+[step 2]
+  → task_list({})
+  ← task_list ok "[ ] 1. List all .py files...\\n[ ] 2. Count lines...\\n[ ] 3. Draft..."
+
+[step 3] Starting task 1.
+  → bash({"command":"find . -name '*.py'"})
+  ← bash ok "exit=0\\n./scripts/build.py..."
+  → task_complete({"id":1})
+
+... (continues through 2 and 3) ...
+
+[final task list]
+[x] 1. List all .py files in the project
+[x] 2. Count lines in each .py file
+[x] 3. Draft a Python script combining both`}
+  exitCode={0}
+/>
+
+## 关键代码
+
+<Diff
+  filename="index.ts"
+  lang="ts"
+  before={`// Step 5 — agent has tools, but no working memory
+const SYSTEM_PROMPT = "You are a helpful coding assistant. Use bash for shell exploration...";
+const tools = [readFileHandler, listFilesHandler, bashHandler];`}
+  after={`class TaskStore {
+  private nextId = 1;
+  private tasks: { id: number; title: string; done: boolean }[] = [];
+  add(title: string) { /* ... */ }
+  complete(id: number) { /* ... */ }
+  format() {
+    return this.tasks.map((t) => \`\${t.done ? "[x]" : "[ ]"} \${t.id}. \${t.title}\`).join("\\n");
+  }
+}
+const store = new TaskStore();
+
+const SYSTEM_PROMPT = \`You are a careful coding assistant.
+
+For any non-trivial request:
+  1. First call task_add one or more times to break the request into 2-5 small tasks.
+  2. Then call task_list to confirm the plan.
+  3. Then execute each task using read_file / list_files / bash.
+  4. After finishing each task, call task_complete with its id.
+  5. When the list is fully checked off, summarize the result for the user.\`;
+
+// Three new tools wired in:
+const tools = [readFileHandler, listFilesHandler, bashHandler,
+  { tool: { name: "task_add", parameters: Type.Object({ title: Type.String() }) },
+    async execute(a) { const t = store.add(a.title); return \`added task \${t.id}: \${t.title}\`; } },
+  { tool: { name: "task_list", parameters: Type.Object({}) },
+    async execute() { return store.format(); } },
+  { tool: { name: "task_complete", parameters: Type.Object({ id: Type.Number() }) },
+    async execute(a) { return \`completed task \${a.id}\`; } },
+];`}
+/>
+
+两个细节：
+
+1. **Task store 是 agent 进程内的状态，不是 LLM context 的一部分。** `task_list` 工具调用是 LLM 拉取它的方式——loop 通过 toolResult 把当前状态喂回去。这是非常重要的解耦：状态可以变得很大（千项任务、文件 diff、agent metrics），LLM 只看每次显式查询的子集。
+2. **`task_complete` 找不到 id 时抛异常而不是返回成功。** Loop 包成 `isError: true` 的 toolResult，模型看到错误标记会重新对照 task_list——这是 §3.1 quiz 里讲的同一条契约的实战。
+
+## 对照 pi-mono
+
+<SourceLink
+  file="packages/coding-agent/src/core/extensions/types.ts"
+  lines="1093"
+  caption="pi.appendEntry——在真正的 pi-mono 里，task store 会写到 session JSONL，--resume 能续上"
+/>
+
+<SourceLink
+  file="packages/coding-agent/src/core/agent-session.ts"
+  lines="2151-2153"
+  caption="appendEntry → SessionManager.appendCustomEntry——custom entries 不进 LLM context，纯 extension 状态。和我们 TaskStore 的语义一致"
+/>
+
+<SourceLink
+  file="packages/coding-agent/src/core/resource-loader.ts"
+  lines="76-112"
+  caption="loadProjectContextFiles——AGENTS.md walk 会把项目里的长任务清单注入 system prompt。和我们的 SYSTEM_PROMPT 是同一个工具，但内容来自磁盘"
+/>
+
+我们的版本"易失"——进程退出 task list 就没了。pi-mono 的 session JSONL 和 AGENTS.md 把它持久化、跨 resume 共享，但执行模型完全相同：状态是 agent 自己的，LLM 通过 tool call 读写它。
+
+## 小测验
+
+<Quiz
+  question="如果把 task store 直接 stringify 后塞进 SYSTEM_PROMPT，每轮 stream 之前重写一次 prompt——这种做法和"用工具读取"相比，问题在哪？"
+  options={[{
+    label: "system prompt 不能动态变化，prompt 缓存会失效",
+    correct: false,
+    explanation: "system prompt 完全可以每轮变（pi-ai 没有限制），cache 是另一个量级的考虑——但不是主要问题。"
+  }, {
+    label: "状态很快撑爆 context window，而工具调用让 LLM 只在需要时拉取当前状态",
+    correct: true,
+    explanation: "100 个任务的 markdown 列表也许 3-4k token；加上历史对话、系统提示、tool definitions，长会话很快 hit 上限。tool 是按需读取——LLM 自己决定什么时候调 task_list，调一次只把当前结果塞进 context 一次，不调就不占位。pi-mono 的 session 持久化也是同样的取舍：custom entries 不进 LLM context。"
+  }, {
+    label: "JSON.stringify 不能正确处理 Date 对象",
+    correct: false,
+    explanation: "无关的细节问题——任意序列化方案都解决得了。"
+  }]}
+/>
+
+## 下一步
+
+最后一步：把这个 agent 套进 pi-tui，做一个真正能聊天的终端界面。底部 Editor 输入、上方滚动事件流、⌃C 中断。从 console.log 升级到 differential rendering——也是这一轮系列里第一次让 agent "感觉像产品"。
