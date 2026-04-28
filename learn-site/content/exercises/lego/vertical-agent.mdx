@@ -1,0 +1,167 @@
+---
+title: "pi-agent 垂直 agent：手搓一个 notes 助手"
+badge: "实操 3 · pi-agent 垂直化"
+subtitle: "pi-coding-agent 只是一种垂直化 —— 三个工具就能搭出 notes / sales / research 任意垂直 agent"
+accentFrom: "#06b6d4"
+accentTo: "#10b981"
+replay: "03-tool-loop"
+prev: "/exercises/lego/ai-only"
+prevLabel: "上一关：只用 pi-ai"
+next: "/exercises/lego/sdk-compare"
+nextLabel: "下一关：三栈对比"
+---
+
+`pi-coding-agent` 写在 `pi-agent-core` 之上，靠 read/write/bash/edit 几个工具长成了"编程助手"。但 **agent-core 本身和编程一点关系没有**——它就是一个 tool 协议 + 执行循环 + 状态外壳。换三把工具，你就能造出 notes 助手、销售助手、客服助手、研究助手。这一关用 `notes.json` + 三个 tool（`note_create / note_search / note_link`）做了一个最小可用的 notes agent，让你看到 pi-agent-core 是个跨垂直的底座。
+
+## 场景
+
+什么时候应该上 `pi-agent-core` 而不是裸 `pi-ai`？
+
+- **多轮工具调用**：用户一句话要求"查 X 然后链接到 Y"，模型可能要先 `search(X)`、再 `search(Y)`、最后 `link(...)`。三轮之间需要 toolResult 喂回模型——你不想自己写这个 loop。
+- **想要 streaming UI**：subscribe `tool_execution_start/end`、`message_update`，下游 UI 能实时显示"正在调用 X 工具"。
+- **状态机化**：`AgentState` 把 messages / tools / streaming partial / pendingToolCalls 全包好了；abort / steer / followUp 都现成的。
+- **不需要 pi-coding-agent 那一套**：不要 builtin filesystem/bash 工具，不要 session 持久化，不要扩展系统——你只想专注垂直工具。
+
+## 关键代码
+
+整个 agent 的"组装"是这一段：定义三个 `AgentTool`，扔进 `new Agent()`，subscribe 一下事件，调 `agent.prompt(...)`。
+
+<Diff
+  filename="index.ts"
+  after={`import { Agent, type AgentTool } from "@mariozechner/pi-agent-core";
+import { getModel, Type } from "@mariozechner/pi-ai";
+
+const noteCreate: AgentTool = {
+  name: "note_create",
+  label: "Create note",
+  description: "Create a new note. Returns the new note's id.",
+  parameters: Type.Object({
+    title: Type.String({ minLength: 1 }),
+    body: Type.String(),
+  }),
+  async execute(_id, { title, body }) {
+    const store = await loadStore();
+    const note = { id: store.nextId++, title, body, links: [], createdAt: Date.now() };
+    store.notes.push(note);
+    await saveStore(store);
+    return {
+      content: [{ type: "text", text: \`Created note #\${note.id}: "\${title}"\` }],
+      details: { noteId: note.id },
+    };
+  },
+};
+
+// noteSearch / noteLink omitted for brevity — same shape
+
+const noteLink: AgentTool = {
+  name: "note_link",
+  label: "Link notes",
+  description: "Add a bidirectional link between two existing notes.",
+  parameters: Type.Object({
+    fromId: Type.Integer({ minimum: 1 }),
+    toId: Type.Integer({ minimum: 1 }),
+  }),
+  async execute(_id, { fromId, toId }) {
+    if (fromId === toId) throw new Error("Cannot link a note to itself");  // throw, never return error content
+    const store = await loadStore();
+    const a = store.notes.find((n) => n.id === fromId);
+    const b = store.notes.find((n) => n.id === toId);
+    if (!a) throw new Error(\`Note #\${fromId} not found\`);
+    if (!b) throw new Error(\`Note #\${toId} not found\`);
+    if (!a.links.includes(toId)) a.links.push(toId);
+    if (!b.links.includes(fromId)) b.links.push(fromId);
+    await saveStore(store);
+    return {
+      content: [{ type: "text", text: \`Linked #\${fromId} <-> #\${toId}\` }],
+      details: { fromId, toId },
+    };
+  },
+};
+
+const agent = new Agent({
+  initialState: {
+    systemPrompt: "You are a notes assistant...",
+    model: getModel("anthropic", "claude-3-5-haiku-20241022"),
+    tools: [noteCreate, noteSearch, noteLink],
+  },
+});
+
+agent.subscribe((event) => {
+  if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+    process.stdout.write(event.assistantMessageEvent.delta);
+  } else if (event.type === "tool_execution_start") {
+    process.stdout.write(\`\\n[tool: \${event.toolName} \${JSON.stringify(event.args)}]\\n\`);
+  } else if (event.type === "tool_execution_end") {
+    const text = event.result.content.find((c) => c.type === "text")?.text ?? "";
+    process.stdout.write(\`[result: \${text}]\\n\`);
+  }
+});
+
+await agent.prompt(process.argv.slice(2).join(" "));`}
+/>
+
+三件事值得指出：
+
+1. **错误必须 throw，不能塞进 content**。`note_link` 检测到 `fromId === toId` 直接 `throw new Error(...)`——loop 在 `executePreparedToolCall` 的 catch 把它转成 `isError: true` 的 toolResult，模型看到错误标记就会重试或换路径。返回 `{content: [{type:"text", text:"error"}]}` 会被当成成功，模型完全不知道发生了什么。深入解释见 [§3.1 Tool 协议](/concepts/agent/3-1-tool-protocol)。
+2. **多轮 loop 自动跑**。用户说"查 UI 相关的链接到 todo"，模型自己拆成 `search(UI)` → `search(todo)` → `link(...)`。三个 turn 之间 messages、tool results 都由 `runAgentLoop` 推动，[§3.2 §3.2 执行循环](/concepts/agent/3-2-loop) 讲了内层 / 外层 while 怎么工作。
+3. **`subscribe` 是无侵入的**：你不改 agent 内部任何状态，只是听事件做 UI。要换成 React、Ink TUI、HTTP SSE，只改这个回调就行。
+
+## 对照 pi-mono
+
+`AgentTool` 协议本体——extends pi-ai 的 `Tool`，加 `label` / `prepareArguments` / `execute`：
+
+<SourceLink file="packages/agent/src/types.ts" lines="281-307" caption="AgentTool, AgentToolResult 定义" />
+
+`agent.prompt()` 进入 `runWithLifecycle` → `runAgentLoop`，这是真正的"双层 while"循环——外层处理 followUp，内层处理 toolCalls + steering：
+
+<SourceLink file="packages/agent/src/agent-loop.ts" lines="155-232" caption="runLoop: 外层 follow-up + 内层 turn 循环 + steering 注入" />
+
+`Agent.subscribe` 注册的回调是**串行 await** 的——`agent_end` 事件已发完，但 `await agent.prompt(...)` 仍要等所有监听器跑完才 resolve：
+
+<SourceLink file="packages/agent/src/agent.ts" lines="491-538" caption="processEvents: per-event 状态归约 + 串行 await listener fan-out" />
+
+## 跑起来
+
+<TerminalPlayback
+  command="npm install && export ANTHROPIC_API_KEY=sk-ant-..."
+  output={`added 92 packages in 2s`}
+/>
+
+<TerminalPlayback
+  command={`npm start "Make a note titled 'design ideas' with body 'event-driven UI is the future'"`}
+  output={`[tool: note_create {"title":"design ideas","body":"event-driven UI is the future"}]
+[result: Created note #1: "design ideas"]
+Done — created note #1 ("design ideas").`}
+/>
+
+<TerminalPlayback
+  command={`npm start "Find anything related to UI and link it to my todo note"`}
+  output={`[tool: note_search {"query":"UI"}]
+[result: Found 1: #1 design ideas — event-driven UI is the future]
+[tool: note_search {"query":"todo"}]
+[result: Found 1: #2 today's todo — read pi-mono source code]
+[tool: note_link {"fromId":1,"toId":2}]
+[result: Linked #1 <-> #2]
+Linked the design-ideas note (#1) to your todo note (#2).`}
+/>
+
+模型在**一个 prompt 里**自己跑了三轮 tool。你写的代码：tool definition + `new Agent(...)` + `subscribe(...)` + `agent.prompt(...)`。loop / state / parallel / abort 全是 pi-agent-core 的事。
+
+## 小测验
+
+<Quiz
+  question="note_link 检测到 fromId === toId，应该如何反馈？哪种写法让 LLM 知道工具失败了？"
+  options={[{
+    label: "return { content: [{type:'text', text:'Cannot link a note to itself'}], details: {} }",
+    correct: false,
+    explanation: "正常 return 等于成功——loop 会生成 isError:false 的 toolResult。LLM 看到的是\"工具成功执行，结果说不能自链\"，会把错误信息当成普通输出，可能继续往后跑而不重试。"
+  }, {
+    label: "throw new Error('Cannot link a note to itself')",
+    correct: true,
+    explanation: "executePreparedToolCall 的 catch 块（agent-loop.ts:524-559）把 thrown error 转成 isError:true 的 toolResult。LLM 看到错误标记会换思路——比如先 search 找到正确的 toId，或者向用户澄清。这是 pi-agent 协议的硬规则。"
+  }, {
+    label: "调 onUpdate({content: [{type:'text', text:'failed'}], details: {}}) 然后 return 一个空结果",
+    correct: false,
+    explanation: "onUpdate 是给长任务汇报进度用的（一次大文件读、一次 shell），不是错误通道。它不影响 isError 标记，模型仍然以为工具成功了。"
+  }]}
+/>

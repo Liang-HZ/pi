@@ -1,0 +1,20 @@
+{
+  "name": "lego-vertical-agent",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A vertical 'notes' agent built on pi-agent-core (NOT coding-agent)",
+  "scripts": {
+    "start": "tsx index.ts",
+    "dev": "tsx watch index.ts"
+  },
+  "dependencies": {
+    "@mariozechner/pi-ai": "file:../../../../packages/ai",
+    "@mariozechner/pi-agent-core": "file:../../../../packages/agent"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
+}
