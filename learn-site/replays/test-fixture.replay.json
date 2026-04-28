@@ -1,0 +1,13 @@
+{
+  "name": "test",
+  "model": "test-model",
+  "duration_ms": 5000,
+  "events": [
+    { "ts": 0, "type": "text", "payload": { "delta": "Hello" } },
+    { "ts": 1000, "type": "tool_call", "payload": { "id": "t1", "name": "read", "args": {} } },
+    { "ts": 2000, "type": "tool_result", "payload": { "id": "t1", "result": "ok" } }
+  ],
+  "annotations": [
+    { "ts": 1000, "text": "tool fired here" }
+  ]
+}
