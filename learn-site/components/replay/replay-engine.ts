@@ -82,6 +82,7 @@ export function createReplayEngine(data: ReplayData): ReplayEngine {
       notify();
     },
     tick(dtMs) {
+      if (!playing) return;
       currentTs = clamp(currentTs + dtMs * speed);
       if (currentTs >= data.duration_ms) {
         currentTs = data.duration_ms;

@@ -12,7 +12,7 @@ export const ReplayEventSchema = z.discriminatedUnion("type", [
     payload: z.object({
       id: z.string(),
       name: z.string(),
-      args: z.record(z.unknown()),
+      args: z.record(z.string(), z.unknown()),
     }),
   }),
   z.object({

@@ -48,8 +48,15 @@ describe("createReplayEngine", () => {
   it("setSpeed multiplier affects tick advancement", () => {
     const e = createReplayEngine(data);
     e.setSpeed(2);
+    e.play();
     e.tick(500);
     expect(e.getState().currentTs).toBe(1000);
+  });
+
+  it("tick is a no-op when paused", () => {
+    const e = createReplayEngine(data);
+    e.tick(500);
+    expect(e.getState().currentTs).toBe(0);
   });
 
   it("play/pause toggle", () => {
