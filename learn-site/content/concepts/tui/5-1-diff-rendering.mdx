@@ -1,0 +1,70 @@
+---
+title: 差分渲染
+badge: §5.1 · packages/tui
+subtitle: 双 buffer + 最小重绘 + ANSI 优化 —— 让终端 UI 不闪
+accentFrom: "#06b6d4"
+accentTo: "#10b981"
+replay: "05-diff-render-frame"
+---
+
+终端不是浏览器，没有 React 那种"虚拟 DOM diff → 实际 DOM patch"的引擎可以借力。但你又不想每帧都 `\x1b[2J` 全屏清屏 —— 那会闪。`pi-tui` 的解法很朴素：**把每一帧渲染成一个 `string[]`（每行一个字符串），跟上一帧逐行比对，只重绘真正变化的行。** 这一切都发生在 `TUI.doRender()` 里。
+
+## 没有 cell-grid，只有两份 string[]
+
+很多 TUI 框架（blessed、ink）会维护一个 `cells[row][col] = { char, fg, bg }` 的二维 back-buffer，diff 到 cell 粒度。`pi-tui` 不这么干 —— 它只维护两个 `string[]`：
+
+- `previousLines`：上一帧的所有行
+- `newLines`：本帧组件树 `render(width)` 拼出来的新行
+
+每行就是一段带 ANSI 转义的字符串。组件返回什么就存什么，TUI 不解析字符串内部结构。这样做的代价是 diff 粒度只能到"行"，一行里改一个字符就要重发整行；好处是实现极简，且 ANSI 样式天然由组件自己负责。
+
+在 diff 之前 `doRender()` 还做两件事：用 `compositeOverlays` / `compositeLineAt` 把 overlay 栈合成进 `newLines`，再用 `extractCursorPosition` 把组件埋下的 `CURSOR_MARKER`（一段零宽的 APC 序列）抠出来 —— 这是给 IME 用的硬件光标位置。最后还有一道防御性检查：`visibleWidth(line) > width` 直接抛错并写崩溃日志，因为超宽行会让后续 diff 的 cursor 计算全部错位。
+
+<SourceLink file="packages/tui/src/tui.ts" lines="885-1201" caption="TUI.doRender() —— 差分渲染主驱动" />
+
+## 三种重绘策略
+
+`doRender()` 内部按优先级选一种策略，全部都用 `\x1b[?2026h … \x1b[?2026l`（synchronized output mode，DEC 私有序列）包起来，让支持的终端把整帧原子提交，从根本上消除 tearing。
+
+1. **首帧** (`previousLines.length === 0`)：直接把每一行写出去，不清屏。假设光标上方的屏幕是干净的，这是 inline TUI 的常规约定。
+2. **全量重绘** (`widthChanged`、`heightChanged`、`clearOnShrink`、或 `firstChanged` 落在上一视口之上)：发 `\x1b[2J\x1b[H\x1b[3J`（清屏 + home + 清 scrollback）然后整片重画。**宽度变化必然走这条路**，因为 ANSI 自动换行会改变每个组件的输出形状，逐行 diff 已经没意义。
+3. **差分更新**：扫描 `firstChanged` 和 `lastChanged`，把光标 `\x1b[<n>A` 移到 `firstChanged` 行，然后对每个变化的行发 `\r\x1b[2K<line>` + `\r\n`。未变的尾部完全不重发。如果新 buffer 比旧的短，多余的尾行额外发 `\x1b[2K` 清掉，再把光标退回来。
+
+`fullRender()` 这个内部辅助函数把策略 1 和 2 统一了：可选地拼上清屏序列、写完所有行、闭合同步序列。
+
+<SourceLink file="packages/tui/src/tui.ts" lines="915-939" caption="fullRender() —— 同步序列包裹的整片写入" />
+
+<SourceLink file="packages/tui/src/tui.ts" lines="982-1131" caption="差分扫描与逐行 emit 循环" />
+
+## 一次 doRender 的事件流
+
+<Mermaid chart={`sequenceDiagram
+    participant App
+    participant TUI as TUI.doRender
+    participant Tree as Component tree
+    participant Term as Terminal
+
+    App->>TUI: requestRender()
+    TUI->>Tree: render(width)
+    Tree-->>TUI: newLines: string[]
+    TUI->>TUI: compositeOverlays(newLines)
+    TUI->>TUI: extractCursorPosition()
+    alt previousLines empty
+        TUI->>Term: ?2026h + lines + ?2026l
+    else widthChanged or above-viewport
+        TUI->>Term: ?2026h + 2J/H/3J + lines + ?2026l
+    else differential
+        TUI->>TUI: scan firstChanged..lastChanged
+        TUI->>Term: cursor moves + 2K + changed lines
+    end
+    TUI->>TUI: previousLines = newLines`} />
+
+<EventReplay />
+
+## 为什么这套够用
+
+差分到行的粒度对 agent TUI 来说够了 —— LLM 流式输出时，最常见的变化是"最后一行追加 token"或"新增一行"。前者只重绘一行，后者只追加一行。键入字符时也是只动 editor 那几行。用户真正会感知到闪烁的场景（resize、主题切换）反正都得整片重画，正好走 fullRender 路径。
+
+最重要的是 `\x1b[?2026h/l` 这对 synchronized output 序列 —— 即使是差分路径，多个 cursor move + erase line + write 之间的中间状态也不会被用户看到。这是 modern terminal（kitty、wezterm、iTerm2、Windows Terminal）共识的反闪烁机制，没有它，再聪明的 diff 也救不了。
+
+<Quiz question="为什么宽度变化必然触发全量清屏 + 重绘，而不能继续走差分路径？又是哪个具体的 ANSI 序列对让每帧成为原子提交？" options={[{"label": "因为宽度变化会改变 ANSI 自动换行的结果，每行的形状都可能不同，逐行 diff 的前提（同一逻辑行对应同一物理行）已经失效；同步序列是 \\x1b[?2026h … \\x1b[?2026l。", "correct": true}, {"label": "因为 doRender 里没有缓存 width；同步序列是 \\x1b[2J\\x1b[H。"}, {"label": "因为 previousLines 会被 resize 事件清空；同步序列是 \\x1b[s … \\x1b[u。"}, {"label": "因为终端会自动重置光标到 home，diff 的偏移量会错；同步序列是 \\x1b[?1049h … \\x1b[?1049l。"}]} />

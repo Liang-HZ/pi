@@ -1,0 +1,93 @@
+---
+title: 组件模型
+badge: §5.2 · packages/tui
+subtitle: Component.render(width) → string[] —— 没有 layout engine 的 UI 树
+accentFrom: "#06b6d4"
+accentTo: "#10b981"
+replay: "05-diff-render-frame"
+---
+
+React 有 reconciler、Yoga 有 flexbox、blessed 有 box model —— `pi-tui` 一个都没有。它的整个组件模型就是一个会返回 `string[]` 的函数，加上一棵手动维护的树。这一节讲清楚为什么这么一个看似贫瘠的接口足以撑起整个 coding-agent 的 UI。
+
+## 一个微型接口
+
+每个组件都实现这四件事，仅此而已：
+
+```ts
+interface Component {
+  render(width: number): string[];
+  handleInput?(data: string): void;
+  invalidate(): void;
+  wantsKeyRelease?: boolean;
+}
+```
+
+`render(width)` 是核心：父组件告诉子组件"你只有这么宽"，子组件返回若干行字符串，每行的 `visibleWidth`（剥掉 ANSI 后的可视宽度）必须 `<= width`。**没有 layout 协商**，没有 `measure / arrange` 两阶段，没有 flex grow，没有 absolute positioning。父组件想给子组件多少宽度就给多少，子组件就老老实实裁剪到那个宽度。
+
+`handleInput(data)` 只有 focused 组件会被调用 —— 后面 §5.3 详谈。`invalidate()` 让组件丢掉它的渲染缓存（通常会递归到子树），主题切换或外部数据变化时由调用方触发。`wantsKeyRelease` 是给 Kitty keyboard protocol 用的 opt-in，默认 TUI 会过滤掉 key-release 事件以兼容老组件。
+
+<SourceLink file="packages/tui/src/tui.ts" lines="17-41" caption="Component 接口 —— 整个组件契约" />
+
+## Container：把树压平成 string[]
+
+`Container` 是规范的父组件实现，也是 `TUI` 自己的基类（所以整棵 UI 树就是一个根 Container）。它的 `render` 实现简单到令人发指：
+
+```ts
+render(width: number): string[] {
+  const lines: string[] = [];
+  for (const child of this.children) {
+    lines.push(...child.render(width));
+  }
+  return lines;
+}
+```
+
+为什么这么直白的"把孩子的行数组拼起来"就够用？因为约定了一个不变量：**每个子组件返回的每一行宽度都恰好不超过 `width`**。在这个前提下，垂直拼接永远是合法的。`doRender` 里的 `visibleWidth(line) > width` 检查就是这个不变量的运行时哨兵 —— 任何一个组件违约，TUI 直接抛错并落崩溃日志，而不是渲染出错位的画面让你 debug 三天。
+
+<SourceLink file="packages/tui/src/tui.ts" lines="178-209" caption="Container.render() —— 深度优先 concat" />
+
+## Box：稍微"重"一点的容器
+
+`Box` 给纯粹的垂直拼接加了三件事，是大多数 UI 块的底座：
+
+1. **padding**：把传入的 `width` 缩成 `contentWidth = width - paddingX*2` 给孩子，渲染完每行前后各加 `paddingX` 个空格。
+2. **背景色函数**：可选的 `bgFn(line, lineIndex)` 包裹每一行，配合 padding 实现"全宽底色"的视觉块。
+3. **缓存**：以 `(width, childLines, bgSample)` 为 key 缓存渲染结果。`childLines` 用 reference equality 比，所以子组件不变就不会重算 padding 和 bgFn —— 在差分渲染下这是性能关键。
+
+leaf 组件像 `Text` 用同样的思路：以 `(text, width)` 为 key 缓存，内部调用 `wrapTextWithAnsi` 在折行时正确切分 ANSI 样式（不能在 SGR 序列中间切断）。`invalidate()` 在树上传播，让主题切换时所有缓存集体失效。
+
+<SourceLink file="packages/tui/src/components/box.ts" lines="74-125" caption="Box.render() —— width 收缩、bg 应用、缓存键" />
+
+## Overlay 和焦点：两条侧线
+
+不是所有 UI 都能塞进树里。下拉补全、命令面板这些"浮在内容之上"的东西不是任何组件的子节点 —— 它们活在 `TUI.overlayStack` 里，独立 `render(width, maxHeight)` 出 `string[]`，然后 `compositeLineAt` 按列把 overlay 的行拼接进基础 buffer。这样 overlay 不参与树的 `width` 流，可以自己决定位置和大小。
+
+焦点是一个简单的指针 `focusedComponent: Component | null`。整个 TUI 同一时刻只有一个组件接收输入。实现 `Focusable` 的组件还会在自己的 `render` 输出里埋一个零宽的 `CURSOR_MARKER`（APC 序列），`doRender` 提取它来定位硬件光标 —— 这是 IME 候选词正确弹出位置的关键。
+
+## UI 树到 buffer 的过程
+
+<Mermaid chart={`flowchart TD
+    TUI["TUI (root Container)"] -->|render(termWidth)| C1[Container]
+    TUI -->|render(termWidth)| Box
+    C1 -->|render(width)| Text
+    C1 -->|render(width)| Editor
+    Box -->|render(width - 2*padX)| Markdown
+    Box -->|render(width - 2*padX)| Loader
+
+    Text --> L1["lines: string[]"]
+    Editor --> L2["lines: string[]"]
+    Markdown --> L3["lines: string[]"]
+    Loader --> L4["lines: string[]"]
+
+    L1 --> Concat[(concat in order)]
+    L2 --> Concat
+    L3 --> Concat
+    L4 --> Concat
+    Concat --> Buffer["newLines: string[]"]
+    Buffer --> Diff[doRender diff vs previousLines]`} />
+
+<EventReplay />
+
+这个模型贫瘠但够用的理由是：agent TUI 的 UI 本质就是从上到下的几个块（历史消息、当前 turn 输出、editor、状态栏）。没有真正需要 absolute 定位或 z-index 的场景，overlay 那一条侧线已经覆盖了所有"浮起来"的需求。把 layout 完全推给"父组件传 width、子组件按 width 渲染"这个约定，整个 packages/tui 的核心代码量比任何带 layout engine 的框架都小一个数量级。
+
+<Quiz question="为什么 Container.render 只需要把孩子的行数组按顺序拼起来就够 —— 这背后假设了子组件输出满足什么条件，doRender 又用什么运行时检查保护这个假设？" options={[{"label": "假设每个子组件返回的每一行 visibleWidth 都不超过传入的 width；doRender 在差分前对每行做 visibleWidth(line) > width 检查，违约时抛错并写崩溃日志。", "correct": true}, {"label": "假设每个子组件返回的行数等于传入的 height；doRender 检查 newLines.length === expectedHeight。"}, {"label": "假设每个子组件不包含 ANSI 转义；doRender 用正则 strip 掉 \\x1b[ 序列。"}, {"label": "假设每个子组件返回的字符串都以 \\n 结尾；doRender 检查行末换行符。"}]} />

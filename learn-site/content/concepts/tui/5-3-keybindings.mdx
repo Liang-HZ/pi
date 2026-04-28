@@ -1,0 +1,95 @@
+---
+title: 键位绑定
+badge: §5.3 · packages/tui
+subtitle: stdin → buffer → 解析 → 焦点路由 —— 一个按键怎么变成动作
+accentFrom: "#06b6d4"
+accentTo: "#10b981"
+replay: "05-diff-render-frame"
+---
+
+终端里的"键盘事件"是个狠角色。一次 `Ctrl+W` 在不同终端下可能是 `\x17`、`\x1b[119;5u`（Kitty CSI-u）、或者 `\x1b[27;5;119~`（xterm modifyOtherKeys）。stdin 还会把转义序列切成两半送你。`pi-tui` 用一条四级流水线把这堆混乱抹平 —— 组件最终只需要写 `kb.matches(data, "tui.editor.deleteWordBackward")`。
+
+## 流水线的四级
+
+### 1. StdinBuffer：先攒成完整序列
+
+`stdin-buffer.ts` 里的 `StdinBuffer.process()` 是物理层和逻辑层的边界。它知道 CSI / OSC / DCS / APC / SS3 这几类 ANSI 序列各自的终止规则（CSI 以 `0x40-0x7E` 范围内的字节结尾、OSC 以 `BEL` 或 `ST` 结尾，等等），只在收到完整序列时才 emit `'data'`。bracketed-paste 包裹的内容则单独 emit `'paste'`，因为粘贴的内容应该当作字符串塞进 editor，而不是逐字符走键位匹配。
+
+这一级的存在是因为 `process.stdin` 的 chunk 边界完全不可靠 —— 你可能先收到 `\x1b[1`、再收到 `;5u`。如果直接拿原始 chunk 去匹配，会把 `\x1b[1` 误判成 `Esc`+`[`+`1` 三个独立按键。
+
+### 2. ProcessTerminal：协议探测
+
+`terminal.ts:127-168` 订阅 `StdinBuffer` 的 `'data'` 事件，做两件事：
+
+- **嗅探一次** Kitty keyboard protocol 响应（`\x1b[?<flags>u`）。如果收到，调 `setKittyProtocolActive(true)` 并启用 flag 7 模式（report all keys including modifiers）。
+- 否则回退到 xterm 的 `modifyOtherKeys=2` 来获得 `Ctrl+letter` 的可区分上报。
+
+之后所有事件直接转给 `inputHandler`（也就是 TUI 实例）。这一级是终端能力协商的唯一入口，结果（kitty active 与否）会被下游的 `matchesKey` 用来选择匹配规则。
+
+### 3. TUI.handleInput：分发与过滤
+
+`TUI.handleInput(data)`（`tui.ts:518-571`）做了一串前置过滤：
+
+1. 先走 `inputListeners` 链 —— 注册过的 listener 可以"消费"输入（比如模态对话框拦截一切按键）。
+2. 嗅 cell-size 响应（`\x1b[8;<rows>;<cols>t`）并吞掉。
+3. 检测 `Shift+Ctrl+D` 调试快捷键。
+4. 过滤 Kitty 的 key-release 事件 —— 除非 focused 组件 `wantsKeyRelease === true`。
+5. 把剩下的 `data` 喂给 `focusedComponent.handleInput(data)`，然后调 `requestRender()`。
+
+注意第 4 步：默认丢掉 key-release 是为了向后兼容。老组件只懂 key-down 语义，给它喂 release 事件会让 `Ctrl+W` 触发两次。
+
+<SourceLink file="packages/tui/src/tui.ts" lines="518-571" caption="TUI.handleInput() —— listener 链、debug、release 过滤、focused 分发" />
+
+### 4. 组件：用 KeybindingsManager 匹配
+
+到了组件这层，逻辑是声明式的：
+
+```ts
+const kb = getKeybindings();
+if (kb.matches(data, "tui.editor.cursorLeft")) { /* ... */ }
+else if (kb.matches(data, "tui.editor.deleteWordBackward")) { /* ... */ }
+```
+
+`KeybindingsManager.matches()` 干两件事：先查 action name 解析出 `KeyId[]`（用户配置覆盖优先于 `TUI_KEYBINDINGS` 默认表），再对每个 `KeyId` 调 `matchesKey(data, keyId)`。`matchesKey` 在 `keys.ts` 里，知道如何把 `"ctrl+w"` 同时匹配 `\x17`、Kitty CSI-u 的 `\x1b[119;5u`、和 modifyOtherKeys 的 `\x1b[27;5;119~`。
+
+`TUI_KEYBINDINGS` 是中央表，把 action 名字映射到默认 `KeyId[]`，比如：
+
+```ts
+"tui.editor.deleteWordBackward": ["ctrl+w", "alt+backspace"]
+```
+
+下游包（coding-agent）通过 TypeScript declaration merging 扩展这张表注册自己的 action，所以 keybindings 既是运行时机制，又是编译期可发现的注册表。
+
+<SourceLink file="packages/tui/src/keybindings.ts" lines="54-134" caption="TUI_KEYBINDINGS 表 + KeybindingsManager.matches()" />
+
+<SourceLink file="packages/tui/src/components/editor.ts" lines="527-615" caption="Editor.handleInput() —— 真实消费方的级联匹配" />
+
+## 数据流图
+
+<Mermaid chart={`flowchart LR
+    Stdin[process.stdin raw bytes] --> Buf[StdinBuffer.process]
+    Buf -->|complete sequence| PT[ProcessTerminal data handler]
+    Buf -->|paste| PT
+    PT -->|Kitty response?| Kitty[setKittyProtocolActive]
+    PT --> TUI[TUI.handleInput]
+    TUI --> Listeners[inputListeners chain]
+    Listeners --> Filter{key release?}
+    Filter -->|yes & !wantsKeyRelease| Drop((drop))
+    Filter -->|no| Focused[focusedComponent.handleInput]
+    Focused --> KB[KeybindingsManager.matches]
+    KB --> MK[matchesKey in keys.ts]
+    MK -->|true| Action[component action e.g. cursorLeft]
+    Action --> RR[TUI.requestRender]`} />
+
+<EventReplay />
+
+## 为什么是 name-based 而非全局 keymap
+
+很多 TUI 框架走全局 keymap：`tui.bindKey("ctrl+w", () => ...)`。`pi-tui` 不走这条路有两个理由：
+
+1. **焦点路由清晰**：键位含义随 focused 组件变化。`Ctrl+W` 在 editor 里是删词，在文件树里可能是关闭面板。把匹配下沉到组件，避免了"全局 keymap 还要带 context filter"的复杂度。
+2. **可重新绑定**：action name 是稳定的 ID，用户配置只需改 `TUI_KEYBINDINGS` 的覆盖项，组件代码完全不用改。如果是绑定到具体字节序列，重映射就要侵入每个组件。
+
+代价是每次按键要走两层间接（manager 查表 + matchesKey 多 KeyId 比对），但终端按键速率从来不是瓶颈，render 才是。
+
+<Quiz question="用户在 Editor 里按下 Ctrl+W。追踪数据路径：哪个模块首先保证字节序列是一段完整的转义序列？哪个 TUI 级过滤可能在 Editor 看到之前就把它吞掉？又是哪两层间接把原始字节变成 action 'tui.editor.deleteWordBackward'？" options={[{"label": "StdinBuffer.process() 累积字节直到完整序列；TUI.handleInput 的 inputListeners 链或 key-release 过滤可能消费它；KeybindingsManager.matches() 把 action name 解析成 KeyId[]，matchesKey() 把 KeyId 对照实际字节。", "correct": true}, {"label": "ProcessTerminal 直接读 stdin；Container.render 的宽度检查可能丢弃它；TUI_KEYBINDINGS 字符串直接和字节比较。"}, {"label": "process.stdin 自动按 ANSI 分包；focusedComponent 的 invalidate() 可能拦截；keys.ts 的正则匹配 + Editor 内部的 switch case。"}, {"label": "node:readline 完成解析；requestRender 的 debounce 可能丢弃；TypeScript declaration merging 在编译期解析 action name。"}]} />
