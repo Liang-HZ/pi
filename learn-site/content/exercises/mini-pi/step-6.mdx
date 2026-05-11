@@ -94,7 +94,7 @@ const tools = [readFileHandler, listFilesHandler, bashHandler,
 
 <SourceLink
   file="packages/coding-agent/src/core/extensions/types.ts"
-  lines="1093"
+  lines="1092-1093"
   caption="pi.appendEntry——在真正的 pi-mono 里，task store 会写到 session JSONL，--resume 能续上"
 />
 
@@ -115,7 +115,7 @@ const tools = [readFileHandler, listFilesHandler, bashHandler,
 ## 小测验
 
 <Quiz
-  question="如果把 task store 直接 stringify 后塞进 SYSTEM_PROMPT，每轮 stream 之前重写一次 prompt——这种做法和"用工具读取"相比，问题在哪？"
+  question={`如果把 task store 直接 stringify 后塞进 SYSTEM_PROMPT，每轮 stream 之前重写一次 prompt——这种做法和"用工具读取"相比，问题在哪？`}
   options={[{
     label: "system prompt 不能动态变化，prompt 缓存会失效",
     correct: false,

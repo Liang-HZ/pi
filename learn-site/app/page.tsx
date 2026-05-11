@@ -30,7 +30,7 @@ export default async function Home() {
             accentTo="#a855f7"
           />
           <PathCard
-            href="/exercises/extend-pi"
+            href="/exercises/extend-pi/tool"
             badge="02 · 二开"
             title="给 pi-mono 加能力"
             description="注册 tool / hook / provider / sub-agent / memory / skill。每步都跑得通。"
@@ -39,7 +39,7 @@ export default async function Home() {
             accentTo="#ef4444"
           />
           <PathCard
-            href="/exercises/lego"
+            href="/exercises/lego/ai-only"
             badge="03 · 拼积木"
             title="混搭 SDK"
             description="只用 pi-ai 加 LLM、用 pi-agent 搭垂直 agent、和 Vercel AI SDK / Google ADK 对比抽象。"
