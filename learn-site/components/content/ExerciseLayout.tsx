@@ -25,7 +25,7 @@ export default function ExerciseLayout({ navSections, toc, badge, title, subtitl
       <ChapterHero badge={badge} title={title} subtitle={subtitle} accent={accent} />
       <div className="mx-auto flex max-w-[1400px]">
         <Sidebar sections={navSections} />
-        <article className="prose-content min-w-0 flex-1 px-6 py-12 text-fg-1">
+        <article id="main-content" className="prose-content min-w-0 flex-1 px-6 py-12 text-fg-1">
           {children}
           <nav className="mt-16 flex items-center justify-between border-t border-surface-border pt-6">
             {prevHref ? (

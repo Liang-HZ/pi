@@ -35,7 +35,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         />
         <style>{`:root { --font-geist: ${GeistSans.style.fontFamily}; --font-harmony: 'HarmonyOS Sans SC', 'PingFang SC', 'Hiragino Sans GB', sans-serif; }`}</style>
       </head>
-      <body className="min-h-dvh">{children}</body>
+      <body className="min-h-dvh">
+        <a href="#main-content" className="skip-link">跳到主内容</a>
+        {children}
+      </body>
     </html>
   );
 }

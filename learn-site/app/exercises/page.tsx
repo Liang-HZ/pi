@@ -5,7 +5,7 @@ export default function ExercisesIndex() {
   return (
     <>
       <TopBar />
-      <main className="mx-auto max-w-5xl px-6 py-16">
+      <main id="main-content" className="mx-auto max-w-5xl px-6 py-16">
         <h1 className="mb-3 text-5xl font-bold font-display">3 条实操路径</h1>
         <p className="mb-12 max-w-2xl text-lg text-fg-2">
           每条独立可走。需要一份 OpenAI 兼容 API 才能跑代码 —— 看 <Link href="/" className="text-brand-400 underline">前置准备</Link>。

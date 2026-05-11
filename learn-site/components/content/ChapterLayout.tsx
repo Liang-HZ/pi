@@ -21,7 +21,7 @@ export default function ChapterLayout({ navSections, toc, badge, title, subtitle
       <ChapterHero badge={badge} title={title} subtitle={subtitle} accent={accent} />
       <div className="mx-auto flex max-w-[1400px]">
         <Sidebar sections={navSections} />
-        <article className="prose-content min-w-0 flex-1 px-6 py-12 text-fg-1">
+        <article id="main-content" className="prose-content min-w-0 flex-1 px-6 py-12 text-fg-1">
           {children}
         </article>
         <TOC items={toc} />

@@ -11,7 +11,7 @@ export default async function PlaygroundPage() {
   return (
     <>
       <TopBar />
-      <main className="mx-auto max-w-5xl px-6 py-12">
+      <main id="main-content" className="mx-auto max-w-5xl px-6 py-12">
         <h1 className="mb-3 text-4xl font-bold font-display">Event Replay Playground</h1>
         <p className="mb-8 text-fg-2">
           Watch a real agent turn unfold event by event. Press space to play/pause, ← → to step.

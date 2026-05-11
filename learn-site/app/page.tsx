@@ -12,6 +12,7 @@ export default async function Home() {
   return (
     <>
       <TopBar />
+      <main id="main-content">
       <LandingHero previewData={previewData} />
 
       <section className="mx-auto max-w-6xl px-6 py-24">
@@ -68,6 +69,7 @@ OPENAI_MODEL=gpt-4o-mini`}</pre>
         </div>
       </section>
 
+      </main>
       <footer className="border-t border-surface-border py-8 text-center text-sm text-fg-3">
         Built with ❤ from <a href="https://github.com/badlogic/pi-mono" className="underline">pi-mono</a>.
       </footer>
