@@ -1,0 +1,132 @@
+---
+title: "Step 7 · 套上 pi-tui"
+badge: "实操 1 · Step 7"
+subtitle: "差分渲染的终端 UI —— 让你的 agent 有个真正的'壳'"
+accentFrom: "#818cf8"
+accentTo: "#a855f7"
+replay: "04-edit-file-session"
+prev: "/exercises/mini-pi/step-6"
+prevLabel: "Step 6 · task 系统"
+---
+
+## 目标
+
+把前 6 步的 agent loop 包进一个真正的终端 UI：上半部分是滚动事件日志，下半部分是输入框，⌃C 中断当前调用。
+
+pi-tui 没有 layout engine —— 一个组件就是 `render(width): string[]`，父容器负责拼起来。所以"做一个 chat UI"在 pi-tui 里大概只需要 100 行壳代码，剩下的就是把 agent 输出塞进 history。
+
+## 跑起来
+
+<TerminalPlayback
+  command={`cd learn-site/exercises/mini-pi/step-7-tui && npm install && npm start`}
+  output={`╭─ mini-pi (step 7) ─────────────────────────────────────╮
+│ · Welcome to mini-pi. Try: 'list .ts files in this dir'│
+│                                                        │
+│                                                        │
+├────────────────────────────────────────────────────────┤
+│ > list .ts files                                       │
+╰────────────────────────────────────────────────────────╯
+
+(submitted)
+
+· [tool_call] list_files { dir: "." }
+· [tool_result] ["index.ts","env.ts"]
+· Found 2 TypeScript files: index.ts, env.ts.
+· [usage] in=124 out=18
+
+> _`}
+/>
+
+差分渲染只重绘变化的行 —— 你能直观看出 pi-tui 在 §5.1 讲的 "三种策略" 是怎么落到实处的。
+
+## 关键代码
+
+<Diff
+  filename="index.ts"
+  lang="ts"
+  after={`// emit() now writes to history instead of process.stdout
+function emit(text: string) {
+  history.push(text);
+  tui.requestRender();
+}
+
+// AbortController flows into streamSimple so ⌃C cancels mid-stream
+const controller = new AbortController();
+activeController = controller;
+const { events } = streamSimple({
+  api, key, model, messages, tools,
+  signal: controller.signal,
+});
+
+// Editor onSubmit: take the line, push it, kick off agent
+editor.onSubmit = (line) => {
+  history.push("> " + line, ">");
+  editor.setText("");
+  runAgent(line);
+};
+
+// Keybinding: ⌃C aborts running, ⌃C again exits
+tui.bindKey("ctrl+c", () => {
+  if (activeController) {
+    activeController.abort();
+    return true;
+  }
+  tui.stop(); process.exit(0);
+});`}
+/>
+
+## 对照 pi-mono
+
+pi-mono 的 coding-agent 用同一个 pi-tui，但 UI 复杂得多 —— 它有 mode 切换、配置面板、文件树等。核心 render 循环还是这套：
+
+<SourceLink
+  file="packages/tui/src/tui.ts"
+  lines="885-940"
+  caption="TUI.doRender — three render strategies (first / full / diff)"
+/>
+
+<SourceLink
+  file="packages/coding-agent/src/modes/interactive/interactive-mode.ts"
+  lines="1-60"
+  caption="how coding-agent composes its TUI from pi-tui primitives"
+/>
+
+差异在脚本量，不在原理。你的 ~300 行 mini-pi 和 41k 行 coding-agent 都走同一个 `doRender → diff buffers → ANSI emit` 路径。
+
+## 你做完了什么
+
+7 步下来，你写了：
+
+- 调通 streaming（[step 1](/exercises/mini-pi/step-1)）
+- tool 定义与执行（[step 2](/exercises/mini-pi/step-2)）
+- 通用 tool loop（[step 3](/exercises/mini-pi/step-3)）
+- 跨 provider（[step 4](/exercises/mini-pi/step-4)）
+- sandbox（[step 5](/exercises/mini-pi/step-5)）
+- task 系统（[step 6](/exercises/mini-pi/step-6)）
+- 终端 UI（这一步）
+
+如果你想继续：
+
+- **想给真 `pi` 加能力**：去 [实操 2 二开 pi](/exercises/extend-pi/tool) ——注册 tool / hook / provider / sub-agent / memory / skill
+- **想把 pi 模块和别的 SDK 拼**：去 [实操 3 拼积木](/exercises/lego/ai-only)
+
+<Quiz
+  question="pi-tui 没有 layout engine 是什么意思？"
+  options={[
+    {
+      label: "pi-tui 内置 Flexbox-like 布局算法",
+      correct: false,
+      explanation: "正好相反——pi-tui 没有 layout engine。"
+    },
+    {
+      label: "Component.render(width) 返回 string[]，父组件负责拼接和定位，没有布局求解",
+      correct: true,
+      explanation: "每个组件只负责把自己渲染成一组行；父容器决定怎么拼。"
+    },
+    {
+      label: "pi-tui 只支持单组件，不能嵌套",
+      correct: false,
+      explanation: "Container 就是用来嵌套的——它把子组件的 render 结果拼起来。"
+    }
+  ]}
+/>

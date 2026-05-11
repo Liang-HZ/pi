@@ -1,0 +1,17 @@
+{
+  "name": "mini-pi-step-7",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "scripts": {
+    "start": "tsx index.ts"
+  },
+  "dependencies": {
+    "@mariozechner/pi-ai": "file:../../../../packages/ai",
+    "@mariozechner/pi-tui": "file:../../../../packages/tui"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "tsx": "^4.20.3"
+  }
+}
