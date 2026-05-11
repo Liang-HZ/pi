@@ -2,6 +2,7 @@ import TopBar from "../nav/TopBar";
 import Sidebar, { type NavSection } from "../nav/Sidebar";
 import TOC, { type TOCItem } from "../nav/TOC";
 import ChapterHero from "../hero/ChapterHero";
+import ReadingProgress from "./ReadingProgress";
 import { ReactNode } from "react";
 
 export interface ExerciseLayoutProps {
@@ -22,6 +23,7 @@ export default function ExerciseLayout({ navSections, toc, badge, title, subtitl
   return (
     <>
       <TopBar />
+      <ReadingProgress />
       <ChapterHero badge={badge} title={title} subtitle={subtitle} accent={accent} />
       <div className="mx-auto flex max-w-[1400px]">
         <Sidebar sections={navSections} />
