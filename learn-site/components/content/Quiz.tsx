@@ -47,11 +47,14 @@ export default function Quiz({ question, options }: QuizProps) {
         {options.map((opt, i) => {
           const isSelected = selected === i;
           const showResult = isSelected && result;
+          const showWrongExplanation = isSelected && result && !result.correct && !!result.explanation;
           return (
             <button
               key={i}
               onClick={() => pick(i)}
               disabled={selected !== null && result?.correct}
+              aria-pressed={isSelected}
+              aria-describedby={showWrongExplanation ? "quiz-explanation" : undefined}
               className={`block w-full rounded-lg border px-4 py-2 text-left text-sm transition-colors ${
                 showResult && opt.correct
                   ? "border-event-stop bg-event-stop/10 text-fg-1"
@@ -68,6 +71,7 @@ export default function Quiz({ question, options }: QuizProps) {
       <AnimatePresence>
         {result?.explanation && (
           <motion.p
+            id="quiz-explanation"
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: "auto" }}
             exit={{ opacity: 0, height: 0 }}

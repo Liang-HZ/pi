@@ -36,7 +36,12 @@ export default async function SourceLink({ file, lines, caption }: SourceLinkPro
         </span>
         {caption ? <span className="text-fg-3 italic">{caption}</span> : null}
       </figcaption>
-      <div className="overflow-x-auto p-4 text-sm" dangerouslySetInnerHTML={{ __html: html }} />
+      <div
+        role="region"
+        aria-label={`source ${file}:${slice.startLine}-${slice.endLine}`}
+        className="overflow-x-auto p-4 text-sm"
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
     </figure>
   );
 }

@@ -44,7 +44,13 @@ export default function Mermaid({ chart, caption }: MermaidProps) {
 
   return (
     <figure className="my-8 overflow-x-auto rounded-2xl border border-surface-border bg-surface-1 p-6">
-      <div ref={ref} className="flex justify-center" dangerouslySetInnerHTML={{ __html: svg || '<div class="text-fg-3 text-sm">Loading diagram…</div>' }} />
+      <div
+        ref={ref}
+        role="img"
+        aria-label={caption ?? "diagram"}
+        className="flex justify-center"
+        dangerouslySetInnerHTML={{ __html: svg || '<div class="text-fg-3 text-sm">Loading diagram…</div>' }}
+      />
       {caption ? <figcaption className="mt-4 text-center text-xs text-fg-3">{caption}</figcaption> : null}
     </figure>
   );
